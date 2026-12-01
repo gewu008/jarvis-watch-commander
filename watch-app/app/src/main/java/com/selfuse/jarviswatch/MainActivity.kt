@@ -78,6 +78,7 @@ class MainActivity : AppCompatActivity() {
     private var onDeviceAsrBroken: Boolean = false
     private var systemAsrBroken: Boolean = false
     private var lastPartialText: String = ""
+    private var lastFleetRefreshMs: Long = 0L
 
     private var alertCountdownRunnable: Runnable? = null
     private val fleetReturnRunnable = Runnable {
@@ -124,9 +125,10 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Prefs.ensureBatteryDefaultsMigrated(this)
 
         coreView = JarvisLivingCoreView(this)
+        coreView.onStateChanged = { runOnUiThread { syncKeepScreenOn() } }
         setContentView(coreView)
         localSpeaker.warmUp()
         syncMenuLabels()
@@ -201,10 +203,38 @@ class MainActivity : AppCompatActivity() {
         }
         if (Prefs.isHomeDutyEnabled(this)) {
             WatchDutyService.start(this)
+        } else {
+            WatchDutyService.stop(this)
         }
 
-        refreshFleet()
+        if (Prefs.isHomeDutyEnabled(this) || !VertexAuthClient.hasCredentials(this)) {
+            refreshFleet()
+        }
         handleIncomingIntent(intent)
+    }
+
+    private fun syncKeepScreenOn() {
+        val keepOn = coreView.flashlightOn ||
+            coreView.coreState == CoreState.LISTENING ||
+            coreView.coreState == CoreState.SPEAKING ||
+            coreView.coreState == CoreState.ALERT
+        if (keepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        coreView.resumeRendering()
+        syncKeepScreenOn()
+    }
+
+    override fun onPause() {
+        coreView.pauseRendering()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -226,7 +256,9 @@ class MainActivity : AppCompatActivity() {
             registerReceiver(dutyReceiver, filter)
         }
         coreView.wsOnline = WatchDutyService.isWsConnected
-        refreshFleet()
+        if (Prefs.isHomeDutyEnabled(this) || !VertexAuthClient.hasCredentials(this)) {
+            refreshFleet(force = false)
+        }
         prewarmVertexToken()
     }
 
@@ -422,6 +454,8 @@ class MainActivity : AppCompatActivity() {
 
         if (coreView.fleet.isNotEmpty()) {
             coreView.fleetSelectedIdx = (coreView.fleetSelectedIdx + dir + coreView.fleet.size) % coreView.fleet.size
+        } else {
+            refreshFleet(force = false)
         }
         coreView.coreState = CoreState.FLEET
         uiHandler.removeCallbacks(fleetReturnRunnable)
@@ -880,7 +914,10 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun refreshFleet() {
+    private fun refreshFleet(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastFleetRefreshMs) < 15_000L) return
+        lastFleetRefreshMs = now
         scope.launch {
             val res = withContext(Dispatchers.IO) { CommanderClient.fetchFleet(this@MainActivity) }
             if (res != null) {
@@ -1058,7 +1095,7 @@ class MainActivity : AppCompatActivity() {
         coreView.quickMenuItems = listOf(
             QuickMenuItem(if (wechatOn) "微信轻声报信：开" else "微信轻声报信：关", "仅报发信人 · 不自动念正文"),
             QuickMenuItem(if (fastOn) "极速本地分流：开" else "极速本地分流：关", "手表指令零云端秒执行"),
-            QuickMenuItem(if (dutyOn) "电脑完工提醒：开" else "电脑完工提醒：关", "桌面会话实时通知"),
+            QuickMenuItem(if (dutyOn) "电脑完工提醒：开" else "电脑完工提醒：关", "默认关更省电 · 按需直连电脑"),
             QuickMenuItem(if (chimeOn) "整点报时：开" else "整点报时：关", "01:00–07:00 自动静默"),
             QuickMenuItem("试听整点报时", "离线神经男声"),
             QuickMenuItem(if (hasCreds) "同步 Vertex 凭证" else "拉取 Vertex 凭证", if (hasCreds) "已就绪 · 点此更新" else "从电脑端导入密钥"),

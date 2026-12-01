@@ -17,6 +17,7 @@ object Prefs {
     private const val KEY_VERTEX_TTS_VOICE = "vertex_tts_voice"
     private const val KEY_WECHAT_ANNOUNCE = "wechat_announce_enabled"
     private const val KEY_FAST_ASR = "fast_asr_enabled"
+    private const val KEY_BATTERY_MIGRATED_220 = "battery_defaults_migrated_220"
 
     const val BRAIN_AUTO = "auto"
     const val BRAIN_VERTEX = "vertex"
@@ -43,10 +44,20 @@ object Prefs {
         sp(ctx).edit().putString(KEY_AUTH_TOKEN, token.trim()).apply()
     }
 
-    fun isHomeDutyEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_HOME_DUTY, true)
+    fun isHomeDutyEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_HOME_DUTY, false)
 
     fun setHomeDutyEnabled(ctx: Context, enabled: Boolean) {
         sp(ctx).edit().putBoolean(KEY_HOME_DUTY, enabled).apply()
+    }
+
+    fun ensureBatteryDefaultsMigrated(ctx: Context) {
+        val prefs = sp(ctx)
+        if (!prefs.getBoolean(KEY_BATTERY_MIGRATED_220, false)) {
+            prefs.edit()
+                .putBoolean(KEY_HOME_DUTY, false)
+                .putBoolean(KEY_BATTERY_MIGRATED_220, true)
+                .apply()
+        }
     }
 
     fun isChimeEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_CHIME_ENABLED, true)

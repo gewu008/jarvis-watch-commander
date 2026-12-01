@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -22,6 +24,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.util.Calendar
 
 class WatchDutyService : Service() {
     companion object {
@@ -52,14 +55,45 @@ class WatchDutyService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var ws: WebSocket? = null
     private var destroyed = false
+    private var lastNotifText: String = ""
+    private val backoffDelaysMs = longArrayOf(10_000L, 30_000L, 60_000L, 180_000L, 300_000L)
+    private var backoffStep = 0
     private val reconnectRunnable = Runnable { connectWs() }
+
+    private var netCallbackRegistered = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (!destroyed && !isWsConnected && Prefs.isHomeDutyEnabled(this@WatchDutyService)) {
+                handler.post {
+                    if (!destroyed && !isWsConnected && Prefs.isHomeDutyEnabled(this@WatchDutyService)) {
+                        backoffStep = 0
+                        handler.removeCallbacks(reconnectRunnable)
+                        handler.postDelayed(reconnectRunnable, 1500L)
+                    }
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        Prefs.ensureBatteryDefaultsMigrated(this)
         ensureChannels()
-        startForeground(NOTIF_ID, buildForegroundNotif("J.A.R.V.I.S. 战术值守待命中"))
+        startForeground(NOTIF_ID, buildForegroundNotif("J.A.R.V.I.S. 电脑值守待命中"))
+        lastNotifText = "J.A.R.V.I.S. 电脑值守待命中"
+        if (!Prefs.isHomeDutyEnabled(this)) {
+            stopSelf()
+            return
+        }
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null) {
+            netCallbackRegistered = runCatching {
+                cm.registerDefaultNetworkCallback(networkCallback)
+                true
+            }.getOrDefault(false)
+        }
         connectWs()
     }
 
@@ -74,6 +108,11 @@ class WatchDutyService : Service() {
     override fun onDestroy() {
         destroyed = true
         handler.removeCallbacksAndMessages(null)
+        if (netCallbackRegistered) {
+            netCallbackRegistered = false
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(networkCallback) }
+        }
         ws?.close(1000, "duty stopped")
         ws = null
         isWsConnected = false
@@ -82,10 +121,32 @@ class WatchDutyService : Service() {
 
     private fun connectWs() {
         if (destroyed || !Prefs.isHomeDutyEnabled(this)) return
+
+        val now = Calendar.getInstance()
+        val hour = now.get(Calendar.HOUR_OF_DAY)
+        if (Prefs.isQuietHoursEnabled(this) && hour in 1..6) {
+            ws?.cancel()
+            ws = null
+            isWsConnected = false
+            updateNotif("夜间省电休眠中 (07:00 恢复)")
+            val wake = (now.clone() as Calendar).apply {
+                set(Calendar.HOUR_OF_DAY, 7)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 5)
+                set(Calendar.MILLISECOND, 0)
+                if (timeInMillis <= now.timeInMillis) add(Calendar.DAY_OF_MONTH, 1)
+            }
+            val waitMs = (wake.timeInMillis - now.timeInMillis).coerceAtLeast(60_000L)
+            handler.removeCallbacks(reconnectRunnable)
+            handler.postDelayed(reconnectRunnable, waitMs)
+            return
+        }
+
         ws?.cancel()
         ws = CommanderClient.openWebSocket(this, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 isWsConnected = true
+                backoffStep = 0
                 updateNotif("J.A.R.V.I.S. 已直连电脑总管")
             }
 
@@ -118,10 +179,14 @@ class WatchDutyService : Service() {
 
     private fun scheduleReconnect() {
         isWsConnected = false
-        if (destroyed) return
+        if (destroyed || !Prefs.isHomeDutyEnabled(this)) return
         updateNotif("J.A.R.V.I.S. 离线等待重连...")
+        val delayMs = backoffDelaysMs[backoffStep.coerceAtMost(backoffDelaysMs.lastIndex)]
+        if (backoffStep < backoffDelaysMs.lastIndex) {
+            backoffStep++
+        }
         handler.removeCallbacks(reconnectRunnable)
-        handler.postDelayed(reconnectRunnable, 6000L)
+        handler.postDelayed(reconnectRunnable, delayMs)
     }
 
     private fun onTaskCompleted(obj: JSONObject) {
@@ -177,6 +242,8 @@ class WatchDutyService : Service() {
     }
 
     private fun updateNotif(text: String) {
+        if (text == lastNotifText) return
+        lastNotifText = text
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_ID, buildForegroundNotif(text))
     }

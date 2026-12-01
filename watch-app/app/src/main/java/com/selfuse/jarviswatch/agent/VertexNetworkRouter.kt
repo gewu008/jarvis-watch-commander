@@ -38,6 +38,12 @@ object VertexNetworkRouter {
         .retryOnConnectionFailure(true)
         .build()
 
+    @Volatile
+    private var cachedBtKey: String = ""
+
+    @Volatile
+    private var cachedBtClient: OkHttpClient? = null
+
     fun isBluetoothNetworkAvailable(ctx: Context): Boolean {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
         return findExistingBluetoothNetwork(cm) != null
@@ -138,37 +144,53 @@ object VertexNetworkRouter {
         cleanup: () -> Unit,
     ): VertexNetSession {
         val hp = runCatching { cm.getLinkProperties(btNet)?.httpProxy }.getOrNull()
-        val builder = baseHttp.newBuilder()
+        val hpHost = hp?.host?.trim().orEmpty()
+        val hpPort = hp?.port ?: 0
+        val btKey = "${btNet.networkHandle}|$hpHost:$hpPort"
+        val label = if (hp != null && hpHost.isNotBlank() && hpPort > 0) {
+            "蓝牙代理($hpHost:$hpPort)"
+        } else {
+            "手机蓝牙代理"
+        }
+
+        val sharedBase = synchronized(this) {
+            if (cachedBtKey == btKey && cachedBtClient != null) {
+                cachedBtClient!!
+            } else {
+                val builder = baseHttp.newBuilder()
+                    .retryOnConnectionFailure(true)
+                val netDns = object : Dns {
+                    override fun lookup(hostname: String) =
+                        runCatching { btNet.getAllByName(hostname).toList() }
+                            .getOrElse { Dns.SYSTEM.lookup(hostname) }
+                }
+                if (hp != null && hpHost.isNotBlank() && hpPort > 0) {
+                    builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(hpHost, hpPort)))
+                    val isLoopback = hpHost == "127.0.0.1" || hpHost.equals("localhost", ignoreCase = true) || hpHost == "::1"
+                    if (!isLoopback) {
+                        builder.socketFactory(btNet.socketFactory)
+                        builder.dns(netDns)
+                    }
+                } else {
+                    builder.socketFactory(btNet.socketFactory)
+                    builder.dns(netDns)
+                    builder.proxy(Proxy.NO_PROXY)
+                }
+                val created = builder.build()
+                cachedBtKey = btKey
+                cachedBtClient = created
+                created
+            }
+        }
+
+        val sessionClient = sharedBase.newBuilder()
             .connectTimeout(connectSec, TimeUnit.SECONDS)
             .readTimeout(readSec, TimeUnit.SECONDS)
             .writeTimeout(writeSec, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-
-        val label: String
-        val netDns = object : Dns {
-            override fun lookup(hostname: String) =
-                runCatching { btNet.getAllByName(hostname).toList() }
-                    .getOrElse { Dns.SYSTEM.lookup(hostname) }
-        }
-        val hpHost = hp?.host?.trim().orEmpty()
-        val hpPort = hp?.port ?: 0
-        if (hp != null && hpHost.isNotBlank() && hpPort > 0) {
-            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(hpHost, hpPort)))
-            val isLoopback = hpHost == "127.0.0.1" || hpHost.equals("localhost", ignoreCase = true) || hpHost == "::1"
-            if (!isLoopback) {
-                builder.socketFactory(btNet.socketFactory)
-                builder.dns(netDns)
-            }
-            label = "蓝牙代理($hpHost:$hpPort)"
-        } else {
-            builder.socketFactory(btNet.socketFactory)
-            builder.dns(netDns)
-            builder.proxy(Proxy.NO_PROXY)
-            label = "手机蓝牙代理"
-        }
+            .build()
 
         return VertexNetSession(
-            client = builder.build(),
+            client = sessionClient,
             usingBluetooth = true,
             transportLabel = label,
             onClose = cleanup,

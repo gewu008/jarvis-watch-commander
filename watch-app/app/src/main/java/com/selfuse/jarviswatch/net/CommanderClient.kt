@@ -68,7 +68,7 @@ object CommanderClient {
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        .pingInterval(90, TimeUnit.SECONDS)
         .build()
 
     fun fetchFleet(ctx: Context): Pair<Int, List<SessionInfo>>? {

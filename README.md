@@ -1,8 +1,8 @@
-# J.A.R.V.I.S. Watch Commander (`v2.1.0`)
+# J.A.R.V.I.S. Watch Commander (`v2.2.0`)
 
-Local-First Unified-Brain Wear OS Voice Commander for **Antigravity IDE**, **Watch/Phone Controls**, and **Google Cloud Vertex AI**.
+Ultra-Battery-Saving Local-First Wear OS Voice Commander for **Antigravity IDE**, **Watch/Phone Controls**, and **Google Cloud Vertex AI**.
 
-面向 **Wear OS（如 Galaxy Watch 8 Classic）** 与桌面端 **Antigravity** 的**本地极速分流 + 统一单脑语音总管**：手表系统操控、设置页跳转（含 One UI Watch 四级降级与实话反馈）、倒计时/电量与内存微信播报优先走手表本地零云端极速通道；复杂任务通过文本/单轮短路 Vertex AI（禁止 Round 2 音频重传）调度 18 项工具与桌面多窗口。
+面向 **Wear OS（如 Galaxy Watch 8 Classic）** 与桌面端 **Antigravity** 的**极致省电 · 本地极速分流 + 统一单脑语音总管**：默认关闭后台常驻值守（全按需连接，随时可一键开启）、息屏/后台彻底停帧、15/30/0fps 自适应零 GC 渲染、按需动态屏幕常亮、蓝牙 HTTP/2 连接池复用与指数退避夜间休眠；本地指令零云端秒执行，复杂任务走单轮/文本 Vertex AI。
 
 ---
 
@@ -11,10 +11,10 @@ Local-First Unified-Brain Wear OS Voice Commander for **Antigravity IDE**, **Wat
 ```text
 ┌───────────────────────────────────────────────────────────────────────────┐
 │                         Wear OS Watch App (Kotlin)                        │
+│  • Battery-First Lifecycle: Default-OFF On-Demand Duty + Dynamic WakeLock │
+│  • Adaptive 15/30/0fps Zero-GC Renderer + Bluetooth HTTP/2 Pool Reuse     │
 │  • Local-First Fast Path: SpeechRecognizer + LocalFastRouter (0 Cloud API)│
 │  • Unified Vertex Brain (Single-Shot Tools + No Round-2 Audio Re-upload)  │
-│  • Main-Thread Activity Launcher + 4-Tier Wear OS Settings Fallback       │
-│  • 60fps Geodesic-Fluid Core + Rotary Bezel Carousel + Bluetooth OTA      │
 └───────────────┬───────────────────────────────────────────┬───────────────┘
                 │ Thin JSON Bridge (Phone LAN / Wi-Fi)      │ TRANSPORT_BLUETOOTH (Phone Proxy)
                 ▼                                           ▼

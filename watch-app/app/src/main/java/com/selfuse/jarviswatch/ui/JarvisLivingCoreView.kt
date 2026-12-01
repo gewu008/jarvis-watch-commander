@@ -41,9 +41,15 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
 
     var coreState: CoreState = CoreState.STANDBY
         set(value) {
-            field = value
+            if (field != value) {
+                field = value
+                onStateChanged?.invoke()
+            }
+            ensureFrameLoopIfNeeded()
             invalidate()
         }
+
+    var onStateChanged: (() -> Unit)? = null
 
     var subtitleText: String = ""
     var topHintText: String = ""
@@ -56,6 +62,11 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
     var fleetSelectedIdx: Int = 0
     var wsOnline: Boolean = false
     var showQuickMenu: Boolean = false
+        set(value) {
+            field = value
+            ensureFrameLoopIfNeeded()
+            invalidate()
+        }
     var quickMenuItems: List<QuickMenuItem> = emptyList()
     var quickMenuSelectedIdx: Int = 0
     var homeDutyLabel: String = "在家值守：开"
@@ -67,7 +78,11 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
     var localMemoCount: Int = 0
     var flashlightOn: Boolean = false
         set(value) {
-            field = value
+            if (field != value) {
+                field = value
+                onStateChanged?.invoke()
+            }
+            ensureFrameLoopIfNeeded()
             invalidate()
         }
 
@@ -102,6 +117,8 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
     private var smoothIrisPull = 0f
     private var animTime = 0f
     private var lastFrameNs = 0L
+    private var renderActive = false
+    private var frameScheduled = false
 
     // Precomputed subdivided geodesic icosahedron (162 vertices, 480 edges)
     private val geoVerts: FloatArray
@@ -111,13 +128,24 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
     private val projZ: FloatArray
 
     // Precomputed particles & wave paths (zero GC per frame)
-    private val particleAngles = FloatArray(190)
-    private val particleRadii = FloatArray(190)
-    private val particleSpeeds = FloatArray(190)
+    private val particleAngles = FloatArray(72)
+    private val particleRadii = FloatArray(72)
+    private val particleSpeeds = FloatArray(72)
     private val wavePath = Path()
     private val bladePath = Path()
     private val arcRect = RectF()
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val reusableDate = Date()
+
+    // Cached shaders (avoid per-frame RadialGradient allocations)
+    private var cachedCoreKey: Long = -1L
+    private var cachedCoreShader: RadialGradient? = null
+    private var cachedStandbyScrimW: Int = -1
+    private var cachedStandbyScrimH: Int = -1
+    private var cachedStandbyScrimShader: RadialGradient? = null
+    private var cachedBottomScrimW: Int = -1
+    private var cachedBottomScrimH: Int = -1
+    private var cachedBottomScrimShader: RadialGradient? = null
 
     private val coreGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val geoLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -212,17 +240,57 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        lastFrameNs = System.nanoTime()
-        Choreographer.getInstance().postFrameCallback(this)
+        resumeRendering()
     }
 
     override fun onDetachedFromWindow() {
-        Choreographer.getInstance().removeFrameCallback(this)
+        pauseRendering()
         super.onDetachedFromWindow()
     }
 
+    fun resumeRendering() {
+        renderActive = true
+        lastFrameNs = System.nanoTime()
+        ensureFrameLoopIfNeeded()
+        invalidate()
+    }
+
+    fun pauseRendering() {
+        renderActive = false
+        frameScheduled = false
+        Choreographer.getInstance().removeFrameCallback(this)
+    }
+
+    private fun scheduleNextFrame() {
+        if (!frameScheduled && renderActive && isAttachedToWindow && !flashlightOn && !showQuickMenu) {
+            frameScheduled = true
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    private fun ensureFrameLoopIfNeeded() {
+        if (flashlightOn || showQuickMenu) {
+            frameScheduled = false
+            Choreographer.getInstance().removeFrameCallback(this)
+        } else {
+            scheduleNextFrame()
+        }
+    }
+
     override fun doFrame(frameTimeNanos: Long) {
-        val dt = ((frameTimeNanos - lastFrameNs).coerceIn(1_000_000L, 50_000_000L)) / 1_000_000_000f
+        frameScheduled = false
+        if (!renderActive || !isAttachedToWindow || flashlightOn || showQuickMenu) {
+            return
+        }
+
+        val minFrameIntervalNs = if (coreState == CoreState.STANDBY) 66_000_000L else 33_000_000L
+        val elapsedNs = frameTimeNanos - lastFrameNs
+        if (lastFrameNs != 0L && elapsedNs < minFrameIntervalNs) {
+            scheduleNextFrame()
+            return
+        }
+
+        val dt = (elapsedNs.coerceIn(1_000_000L, 120_000_000L)) / 1_000_000_000f
         lastFrameNs = frameTimeNanos
         animTime += dt
 
@@ -258,7 +326,7 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
         }
 
         invalidate()
-        Choreographer.getInstance().postFrameCallback(this)
+        scheduleNextFrame()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -326,7 +394,7 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
         val gCol = if (isAlert) 235 else 218
         val bCol = if (isAlert) 182 else 244
 
-        val steps = 84
+        val steps = 48
         for (layer in 0 until 4) {
             val lr = baseR * (0.94f + layer * 0.055f)
             val ph = animTime * (0.65f + layer * 0.22f) + layer * 1.15f
@@ -385,34 +453,40 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
 
             var ro = rOut
             var al = ((64f + 86f * caustic) * (0.6f + 0.4f * dimFactor)).toInt()
-            var rgb = Triple(11, 128, 152)
+            var cr = 11
+            var cg = 128
+            var cb = 152
 
             when (coreState) {
                 CoreState.STANDBY -> {
                     val activeBlades = min(runningCount, 6)
                     val doneCount = max(0, totalCount - runningCount).coerceAtMost(4)
                     if (i < activeBlades) {
-                        rgb = Triple(34, 228, 248)
+                        cr = 34; cg = 228; cb = 248
                         al = 175
                     } else if (i in activeBlades until (activeBlades + doneCount)) {
-                        rgb = Triple(34, 245, 180)
+                        cr = 34; cg = 245; cb = 180
                         al = 165
                     }
                 }
                 CoreState.SPEAKING -> {
                     val sp = smoothBands[i]
                     ro = rOut + halfPx(canvas) * (0.01f + 0.115f * sp)
-                    rgb = if (sp > 0.35f) Triple(72, 240, 255) else Triple(14, 150, 178)
+                    if (sp > 0.35f) {
+                        cr = 72; cg = 240; cb = 255
+                    } else {
+                        cr = 14; cg = 150; cb = 178
+                    }
                     al = (95f + 145f * sp).toInt().coerceIn(60, 240)
                 }
                 CoreState.LISTENING -> {
-                    rgb = Triple(22, 200, 225)
+                    cr = 22; cg = 200; cb = 225
                     al = (88f + 115f * caustic * (0.5f + 0.5f * smoothMic)).toInt().coerceIn(55, 225)
                 }
                 CoreState.ALERT -> {
                     val lit = i < (n * alertCountdownRatio).toInt()
                     if (lit) {
-                        rgb = Triple(34, 245, 180)
+                        cr = 34; cg = 245; cb = 180
                         al = 148
                     } else {
                         al = 28
@@ -422,7 +496,7 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
                     if (fleet.isNotEmpty()) {
                         val selSector = (fleetSelectedIdx * (n / max(1, fleet.size))) % n
                         if (abs(i - selSector) <= 1) {
-                            rgb = Triple(34, 245, 180)
+                            cr = 34; cg = 245; cb = 180
                             al = 195
                         }
                     }
@@ -436,7 +510,7 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
             bladePath.lineTo(cx + rIn * cos(a0), cy + rIn * sin(a0))
             bladePath.close()
 
-            bladeFillPaint.color = Color.argb(al.coerceIn(18, 245), rgb.first, rgb.second, rgb.third)
+            bladeFillPaint.color = Color.argb(al.coerceIn(18, 245), cr, cg, cb)
             bladeEdgePaint.color = Color.argb((al * 0.48f).toInt().coerceIn(10, 140), 175, 248, 255)
             canvas.drawPath(bladePath, bladeFillPaint)
             canvas.drawPath(bladePath, bladeEdgePaint)
@@ -501,18 +575,26 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
             CoreState.ALERT, CoreState.FLEET -> 65
             CoreState.STANDBY -> 130
         }
-        coreGlowPaint.shader = RadialGradient(
-            cx,
-            cy,
-            rSphere * 1.06f,
-            intArrayOf(
-                Color.argb(coreAlpha, 195, 252, 255),
-                Color.argb((coreAlpha * 0.65f).toInt(), 20, 185, 210),
-                Color.argb(0, 0, 28, 36),
-            ),
-            floatArrayOf(0f, 0.56f, 1f),
-            Shader.TileMode.CLAMP,
-        )
+        val coreKey = (width.toLong() shl 40) or
+            (height.toLong() shl 24) or
+            ((coreAlpha / 8).toLong() shl 12) or
+            ((rSphere / 4f).toInt().toLong() and 0xFFFL)
+        if (cachedCoreShader == null || cachedCoreKey != coreKey) {
+            cachedCoreKey = coreKey
+            cachedCoreShader = RadialGradient(
+                cx,
+                cy,
+                rSphere * 1.06f,
+                intArrayOf(
+                    Color.argb(coreAlpha, 195, 252, 255),
+                    Color.argb((coreAlpha * 0.65f).toInt(), 20, 185, 210),
+                    Color.argb(0, 0, 28, 36),
+                ),
+                floatArrayOf(0f, 0.56f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        coreGlowPaint.shader = cachedCoreShader
         canvas.drawCircle(cx, cy, rSphere * 1.04f, coreGlowPaint)
 
         // Rotate & project all 162 geodesic sphere vertices
@@ -574,15 +656,21 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
     private fun drawHudOverlay(canvas: Canvas, cx: Float, cy: Float, half: Float) {
         when (coreState) {
             CoreState.STANDBY -> {
-                scrimPaint.shader = RadialGradient(
-                    cx, cy, half * 0.34f,
-                    intArrayOf(Color.argb(175, 0, 6, 10), Color.argb(0, 0, 6, 10)),
-                    null, Shader.TileMode.CLAMP,
-                )
+                if (cachedStandbyScrimShader == null || cachedStandbyScrimW != width || cachedStandbyScrimH != height) {
+                    cachedStandbyScrimW = width
+                    cachedStandbyScrimH = height
+                    cachedStandbyScrimShader = RadialGradient(
+                        cx, cy, half * 0.34f,
+                        intArrayOf(Color.argb(175, 0, 6, 10), Color.argb(0, 0, 6, 10)),
+                        null, Shader.TileMode.CLAMP,
+                    )
+                }
+                scrimPaint.shader = cachedStandbyScrimShader
                 canvas.drawCircle(cx, cy, half * 0.34f, scrimPaint)
 
                 clockPaint.textSize = half * 0.235f
-                canvas.drawText(timeFmt.format(Date()), cx, cy + half * 0.045f, clockPaint)
+                reusableDate.time = System.currentTimeMillis()
+                canvas.drawText(timeFmt.format(reusableDate), cx, cy + half * 0.045f, clockPaint)
 
                 subPaint.textSize = half * 0.088f
                 subPaint.color = Color.argb(230, 148, 244, 252)
@@ -599,11 +687,16 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
 
             CoreState.LISTENING, CoreState.SPEAKING -> {
                 // Smooth bottom radial veil so frameless text sits cleanly over void edge
-                scrimPaint.shader = RadialGradient(
-                    cx, half * 1.92f, half * 0.65f,
-                    intArrayOf(Color.argb(235, 0, 4, 8), Color.argb(0, 0, 4, 8)),
-                    null, Shader.TileMode.CLAMP,
-                )
+                if (cachedBottomScrimShader == null || cachedBottomScrimW != width || cachedBottomScrimH != height) {
+                    cachedBottomScrimW = width
+                    cachedBottomScrimH = height
+                    cachedBottomScrimShader = RadialGradient(
+                        cx, half * 1.92f, half * 0.65f,
+                        intArrayOf(Color.argb(235, 0, 4, 8), Color.argb(0, 0, 4, 8)),
+                        null, Shader.TileMode.CLAMP,
+                    )
+                }
+                scrimPaint.shader = cachedBottomScrimShader
                 canvas.drawCircle(cx, half * 1.92f, half * 0.65f, scrimPaint)
 
                 subPaint.textSize = half * 0.082f

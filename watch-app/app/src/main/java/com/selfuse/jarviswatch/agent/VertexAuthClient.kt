@@ -37,13 +37,18 @@ object VertexAuthClient {
     @Volatile
     private var cachedProjectId: String = ""
 
+    @Volatile
+    private var cachedHasCreds: Boolean? = null
+
     private fun saFile(ctx: Context): File = File(ctx.filesDir, SA_FILE_NAME)
 
     @Synchronized
     fun hasCredentials(ctx: Context): Boolean {
+        cachedHasCreds?.let { return it }
         val f = saFile(ctx)
-        if (!f.isFile || f.length() < 100L) return false
-        return parseServiceAccount(f.readText(Charsets.UTF_8)) != null
+        val ok = f.isFile && f.length() >= 100L && parseServiceAccount(f.readText(Charsets.UTF_8)) != null
+        cachedHasCreds = ok
+        return ok
     }
 
     @Synchronized
@@ -71,6 +76,7 @@ object VertexAuthClient {
             cachedToken = ""
             cachedExpireAtMs = 0L
             cachedProjectId = info.projectId
+            cachedHasCreds = true
             Result.success(info.projectId)
         } catch (t: Throwable) {
             Result.failure(IllegalArgumentException("RSA 私钥格式解析失败: ${t.message ?: "unknown"}"))
@@ -82,6 +88,7 @@ object VertexAuthClient {
         cachedToken = ""
         cachedExpireAtMs = 0L
         cachedProjectId = ""
+        cachedHasCreds = false
         runCatching { saFile(ctx).delete() }
     }
 
