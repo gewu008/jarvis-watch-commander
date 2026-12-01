@@ -165,7 +165,13 @@ object VertexAuthClient {
             val clientEmail = obj.optString("client_email").trim()
             val privateKeyPem = obj.optString("private_key").trim()
             val privateKeyId = obj.optString("private_key_id").trim()
-            val tokenUri = obj.optString("token_uri").trim().ifBlank { DEFAULT_TOKEN_URI }
+            val rawUri = obj.optString("token_uri").trim().ifBlank { DEFAULT_TOKEN_URI }
+            val parsedUri = runCatching { java.net.URI(rawUri) }.getOrNull()
+            val host = parsedUri?.host?.lowercase().orEmpty()
+            val validTokenUri = parsedUri != null &&
+                parsedUri.scheme.equals("https", ignoreCase = true) &&
+                (host == "oauth2.googleapis.com" || host.endsWith(".googleapis.com"))
+            val tokenUri = if (validTokenUri) rawUri else DEFAULT_TOKEN_URI
             if (projectId.isBlank() || clientEmail.isBlank() || privateKeyPem.isBlank()) {
                 null
             } else {

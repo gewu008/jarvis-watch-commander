@@ -53,7 +53,7 @@ object LocalFastRouter {
     private val rxClearMemos = Regex("(清空|删除全部|全删).*备忘")
     private val rxWechatRead = Regex("(谁发微信|最新微信|念一下微信|有没有微信)")
     private val rxMissedCalls = Regex("(未接来电|谁打电话|有没有来电)")
-    private val rxQuickFleet = Regex("^(现在)?(有)?(谁在干活|哪些窗口在干活|看看电脑窗口|电脑窗口状态)$")
+    private val rxQuickFleet = Regex("(谁在干活|哪些窗口在干活|看看电脑窗口|电脑窗口状态)")
 
     fun tryHandle(ctx: Context, rawText: String): FastRouteResult {
         val clean = rawText.trim().replace(rxTrailPunct, "")
@@ -62,10 +62,13 @@ object LocalFastRouter {
         }
         val lower = clean.lowercase(Locale.getDefault())
 
-        // Guard against complex PC window instructions or messaging/calling commands
+        // Guard against leading negations or complex delegation / messaging / calling commands
+        if (clean.startsWith("不要") || clean.startsWith("别") || clean.startsWith("不用")) {
+            return FastRouteResult(false)
+        }
         if (clean.contains("告诉") || clean.contains("回复") || clean.contains("同步") ||
-            clean.contains("打电话") || clean.contains("拨打") || clean.contains("让窗口") ||
-            clean.contains("给窗口")
+            clean.contains("拨打") || clean.contains("让窗口") || clean.contains("给窗口") ||
+            (clean.contains("打电话") && !rxMissedCalls.containsMatchIn(clean))
         ) {
             return FastRouteResult(false)
         }
@@ -181,7 +184,13 @@ object LocalFastRouter {
             val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
             val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-            val pcOnline = if (WatchDutyService.isWsConnected) "在线" else "离线"
+            val dutyWs = WatchDutyService.isWsConnected
+            val pcReachable = dutyWs || CommanderClient.checkHealth(ctx)
+            val pcOnline = when {
+                dutyWs -> "在线（实时推送中）"
+                pcReachable -> "在线（按需直连）"
+                else -> "未连上"
+            }
             val notifState = if (JarvisNotificationListener.isEnabled(ctx)) "已开启" else "未开启"
             val batText = if (pct >= 0) "电量百分之${pct}${if (charging) "，正在充电" else ""}" else "电量读取中"
             val memoCount = WatchMemoStore.listAll(ctx).size

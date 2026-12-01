@@ -13,6 +13,8 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.sin
@@ -131,6 +133,7 @@ class LocalFallbackSpeaker(ctx: Context) {
     private var ready = false
     @Volatile
     private var speaking = false
+    private val uttGen = AtomicLong(0L)
     private var tts: TextToSpeech? = null
     private var pendingText: String? = null
     private var pendingWave: ((Float, FloatArray) -> Unit)? = null
@@ -161,8 +164,11 @@ class LocalFallbackSpeaker(ctx: Context) {
                 }
             } else {
                 ready = false
-                pendingComplete?.invoke()
+                val cb = pendingComplete
                 pendingText = null
+                pendingWave = null
+                pendingComplete = null
+                cb?.invoke()
             }
         }
     }
@@ -183,7 +189,6 @@ class LocalFallbackSpeaker(ctx: Context) {
             pendingText = clean
             pendingWave = onWave
             pendingComplete = onComplete
-            // Safety guard if TTS engine fails to bind within 3 seconds
             thread(start = true, isDaemon = true, name = "JarvisTtsWait") {
                 Thread.sleep(3000)
                 if (!ready && pendingText != null) {
@@ -198,45 +203,51 @@ class LocalFallbackSpeaker(ctx: Context) {
         }
 
         stop()
+        val myGen = uttGen.incrementAndGet()
         speaking = true
+        val doneOnce = AtomicBoolean(false)
+        fun finishOnce() {
+            if (doneOnce.compareAndSet(false, true)) {
+                if (uttGen.get() == myGen) {
+                    speaking = false
+                }
+                onWave(0f, FloatArray(12))
+                onComplete()
+            }
+        }
+
         val uttId = UUID.randomUUID().toString()
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
-                startPulseLoop(onWave)
+                if (uttGen.get() == myGen) {
+                    startPulseLoop(myGen, onWave)
+                }
             }
 
             override fun onDone(utteranceId: String?) {
-                speaking = false
-                onWave(0f, FloatArray(12))
-                onComplete()
+                finishOnce()
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                speaking = false
-                onWave(0f, FloatArray(12))
-                onComplete()
+                finishOnce()
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                speaking = false
-                onWave(0f, FloatArray(12))
-                onComplete()
+                finishOnce()
             }
         })
         val code = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, uttId)
         if (code != TextToSpeech.SUCCESS) {
-            speaking = false
-            onWave(0f, FloatArray(12))
-            onComplete()
+            finishOnce()
         }
     }
 
-    private fun startPulseLoop(onWave: (rms: Float, bands: FloatArray) -> Unit) {
+    private fun startPulseLoop(gen: Long, onWave: (rms: Float, bands: FloatArray) -> Unit) {
         thread(start = true, isDaemon = true, name = "JarvisLocalWave") {
             var t = 0f
             val bands = FloatArray(12)
-            while (speaking) {
+            while (speaking && uttGen.get() == gen) {
                 for (i in bands.indices) {
                     bands[i] = (0.28f + 0.52f * abs(sin(t * 1.4f + i * 0.55f))).coerceIn(0f, 1f)
                 }
@@ -253,8 +264,13 @@ class LocalFallbackSpeaker(ctx: Context) {
     }
 
     fun stop() {
+        uttGen.incrementAndGet()
         speaking = false
+        val cb = pendingComplete
         pendingText = null
+        pendingWave = null
+        pendingComplete = null
+        cb?.invoke()
         runCatching { tts?.stop() }
     }
 

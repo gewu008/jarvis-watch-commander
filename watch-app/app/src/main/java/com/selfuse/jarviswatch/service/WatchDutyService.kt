@@ -25,6 +25,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.Calendar
+import kotlin.concurrent.thread
 
 class WatchDutyService : Service() {
     companion object {
@@ -55,6 +56,7 @@ class WatchDutyService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var ws: WebSocket? = null
     private var destroyed = false
+    private var connecting = false
     private var lastNotifText: String = ""
     private val backoffDelaysMs = longArrayOf(10_000L, 30_000L, 60_000L, 180_000L, 300_000L)
     private var backoffStep = 0
@@ -63,13 +65,11 @@ class WatchDutyService : Service() {
     private var netCallbackRegistered = false
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            if (!destroyed && !isWsConnected && Prefs.isHomeDutyEnabled(this@WatchDutyService)) {
-                handler.post {
-                    if (!destroyed && !isWsConnected && Prefs.isHomeDutyEnabled(this@WatchDutyService)) {
-                        backoffStep = 0
-                        handler.removeCallbacks(reconnectRunnable)
-                        handler.postDelayed(reconnectRunnable, 1500L)
-                    }
+            handler.post {
+                if (!destroyed && !isWsConnected && !connecting && Prefs.isHomeDutyEnabled(this@WatchDutyService)) {
+                    backoffStep = 0
+                    handler.removeCallbacks(reconnectRunnable)
+                    handler.postDelayed(reconnectRunnable, 1500L)
                 }
             }
         }
@@ -120,7 +120,7 @@ class WatchDutyService : Service() {
     }
 
     private fun connectWs() {
-        if (destroyed || !Prefs.isHomeDutyEnabled(this)) return
+        if (destroyed || !Prefs.isHomeDutyEnabled(this) || connecting) return
 
         val now = Calendar.getInstance()
         val hour = now.get(Calendar.HOUR_OF_DAY)
@@ -142,39 +142,71 @@ class WatchDutyService : Service() {
             return
         }
 
-        ws?.cancel()
-        ws = CommanderClient.openWebSocket(this, object : WebSocketListener() {
+        connecting = true
+        thread(start = true, isDaemon = true, name = "JarvisDutyProbe") {
+            val reachable = runCatching { CommanderClient.checkHealth(this@WatchDutyService) }.getOrDefault(false)
+            handler.post {
+                connecting = false
+                if (destroyed || !Prefs.isHomeDutyEnabled(this@WatchDutyService)) return@post
+                if (!reachable) {
+                    scheduleReconnect()
+                    return@post
+                }
+                openSocketOnMain()
+            }
+        }
+    }
+
+    private fun openSocketOnMain() {
+        val old = ws
+        ws = null
+        old?.cancel()
+
+        val socket = CommanderClient.openWebSocket(this, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                isWsConnected = true
-                backoffStep = 0
-                updateNotif("J.A.R.V.I.S. 已直连电脑总管")
+                handler.post {
+                    if (destroyed || webSocket !== ws) return@post
+                    isWsConnected = true
+                    backoffStep = 0
+                    updateNotif("J.A.R.V.I.S. 已直连电脑总管")
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                try {
-                    val obj = JSONObject(text)
-                    when (obj.optString("type")) {
-                        "task_completed" -> onTaskCompleted(obj)
-                        "fleet_update" -> {
-                            sendBroadcast(
-                                Intent(ACTION_FLEET_UPDATE)
-                                    .setPackage(packageName)
-                                    .putExtra("json", obj.optJSONObject("data")?.toString().orEmpty())
-                            )
+                handler.post {
+                    if (destroyed || webSocket !== ws) return@post
+                    try {
+                        val obj = JSONObject(text)
+                        when (obj.optString("type")) {
+                            "task_completed" -> onTaskCompleted(obj)
+                            "fleet_update" -> {
+                                sendBroadcast(
+                                    Intent(ACTION_FLEET_UPDATE)
+                                        .setPackage(packageName)
+                                        .putExtra("json", obj.optJSONObject("data")?.toString().orEmpty())
+                                )
+                            }
                         }
+                    } catch (_: Throwable) {
                     }
-                } catch (_: Throwable) {
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                scheduleReconnect()
+                handler.post {
+                    if (destroyed || webSocket !== ws) return@post
+                    scheduleReconnect()
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                scheduleReconnect()
+                handler.post {
+                    if (destroyed || webSocket !== ws) return@post
+                    scheduleReconnect()
+                }
             }
         })
+        ws = socket
     }
 
     private fun scheduleReconnect() {
@@ -196,7 +228,6 @@ class WatchDutyService : Service() {
         val promptText = obj.optString("prompt_text", "已完成，需要为您播报详细汇报吗？")
         val audioUrl = obj.optString("audio_url", "")
 
-        // Broadcast if UI is foreground, and also bring MainActivity up so user can answer hands-free
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             action = ACTION_TASK_ALERT
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)

@@ -146,6 +146,18 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
     private var cachedBottomScrimW: Int = -1
     private var cachedBottomScrimH: Int = -1
     private var cachedBottomScrimShader: RadialGradient? = null
+    private var cachedAlertScrimW: Int = -1
+    private var cachedAlertScrimH: Int = -1
+    private var cachedAlertScrimShader: RadialGradient? = null
+    private var cachedFleetScrimW: Int = -1
+    private var cachedFleetScrimH: Int = -1
+    private var cachedFleetScrimShader: RadialGradient? = null
+
+    private val standbyTickRunnable = Runnable {
+        if (renderActive && isAttachedToWindow && !flashlightOn && !showQuickMenu) {
+            doFrame(System.nanoTime())
+        }
+    }
 
     private val coreGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val geoLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -258,21 +270,32 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
     fun pauseRendering() {
         renderActive = false
         frameScheduled = false
+        removeCallbacks(standbyTickRunnable)
         Choreographer.getInstance().removeFrameCallback(this)
     }
 
     private fun scheduleNextFrame() {
         if (!frameScheduled && renderActive && isAttachedToWindow && !flashlightOn && !showQuickMenu) {
             frameScheduled = true
-            Choreographer.getInstance().postFrameCallback(this)
+            if (coreState == CoreState.STANDBY) {
+                removeCallbacks(standbyTickRunnable)
+                postDelayed(standbyTickRunnable, 66L)
+            } else {
+                removeCallbacks(standbyTickRunnable)
+                Choreographer.getInstance().postFrameCallback(this)
+            }
         }
     }
 
     private fun ensureFrameLoopIfNeeded() {
         if (flashlightOn || showQuickMenu) {
             frameScheduled = false
+            removeCallbacks(standbyTickRunnable)
             Choreographer.getInstance().removeFrameCallback(this)
         } else {
+            frameScheduled = false
+            removeCallbacks(standbyTickRunnable)
+            Choreographer.getInstance().removeFrameCallback(this)
             scheduleNextFrame()
         }
     }
@@ -714,11 +737,16 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
             }
 
             CoreState.ALERT -> {
-                scrimPaint.shader = RadialGradient(
-                    cx, cy, half * 0.56f,
-                    intArrayOf(Color.argb(205, 0, 6, 10), Color.argb(0, 0, 6, 10)),
-                    null, Shader.TileMode.CLAMP,
-                )
+                if (cachedAlertScrimShader == null || cachedAlertScrimW != width || cachedAlertScrimH != height) {
+                    cachedAlertScrimW = width
+                    cachedAlertScrimH = height
+                    cachedAlertScrimShader = RadialGradient(
+                        cx, cy, half * 0.56f,
+                        intArrayOf(Color.argb(205, 0, 6, 10), Color.argb(0, 0, 6, 10)),
+                        null, Shader.TileMode.CLAMP,
+                    )
+                }
+                scrimPaint.shader = cachedAlertScrimShader
                 canvas.drawCircle(cx, cy, half * 0.56f, scrimPaint)
 
                 // Bottom 8s auto-listen glowing emerald arc
@@ -741,11 +769,16 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
             }
 
             CoreState.FLEET -> {
-                scrimPaint.shader = RadialGradient(
-                    cx, cy, half * 0.58f,
-                    intArrayOf(Color.argb(215, 0, 6, 10), Color.argb(0, 0, 6, 10)),
-                    null, Shader.TileMode.CLAMP,
-                )
+                if (cachedFleetScrimShader == null || cachedFleetScrimW != width || cachedFleetScrimH != height) {
+                    cachedFleetScrimW = width
+                    cachedFleetScrimH = height
+                    cachedFleetScrimShader = RadialGradient(
+                        cx, cy, half * 0.58f,
+                        intArrayOf(Color.argb(215, 0, 6, 10), Color.argb(0, 0, 6, 10)),
+                        null, Shader.TileMode.CLAMP,
+                    )
+                }
+                scrimPaint.shader = cachedFleetScrimShader
                 canvas.drawCircle(cx, cy, half * 0.58f, scrimPaint)
 
                 // 3 o'clock rotating bezel detent lock triangle

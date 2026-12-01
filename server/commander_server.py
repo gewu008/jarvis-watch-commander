@@ -45,6 +45,8 @@ class WatchCommanderServer:
         self._tasks: list[asyncio.Task[Any]] = []
         self._latest_focused_id = ""
         self._latest_pending_alert_id = ""
+        self._pending_idle_polls: dict[str, int] = {}
+        self._apk_sha_cache: tuple[int, int, str] | None = None
         self.vertex_sa_path = VERTEX_SA_LOCAL_PATH
 
     async def _maybe_tts_url(self, speech: str, prefix: str) -> str:
@@ -58,8 +60,6 @@ class WatchCommanderServer:
         token = ""
         if auth.lower().startswith("bearer "):
             token = auth[7:].strip()
-        if not token:
-            token = request.query.get("token", "").strip()
         return bool(token) and secrets.compare_digest(token, self.auth_token)
 
     def _fleet_payload(self) -> dict[str, Any]:
@@ -76,14 +76,19 @@ class WatchCommanderServer:
         if not self.ws_clients:
             return
         raw = json.dumps(payload, ensure_ascii=False)
-        dead = []
+        live = [ws for ws in list(self.ws_clients) if not ws.closed]
         for ws in list(self.ws_clients):
-            try:
-                await ws.send_str(raw)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.ws_clients.discard(ws)
+            if ws.closed:
+                self.ws_clients.discard(ws)
+        if not live:
+            return
+        results = await asyncio.gather(
+            *(asyncio.wait_for(ws.send_str(raw), timeout=3.0) for ws in live),
+            return_exceptions=True,
+        )
+        for ws, res in zip(live, results):
+            if isinstance(res, Exception):
+                self.ws_clients.discard(ws)
 
     async def _watcher_loop(self) -> None:
         """Monitor all Antigravity windows and broadcast proactive completion alerts."""
@@ -108,26 +113,33 @@ class WatchCommanderServer:
                         prev_state, prev_steps = self._last_states.get(it.conv_id, (it.run_state, it.step_count))
                         self._last_states[it.conv_id] = (it.run_state, it.step_count)
 
-                        # Trigger proactive alert when a worker conversation transitions RUNNING -> IDLE!
+                        # Trigger proactive alert only after remaining IDLE for 2 consecutive polls
                         if prev_state == "running" and it.run_state == "idle":
-                            now_mono = time.monotonic()
-                            last_at = self._last_alert_at.get(it.conv_id, 0.0)
-                            if (now_mono - last_at) < self.alert_cooldown_sec:
-                                continue
-                            self._last_alert_at[it.conv_id] = now_mono
-                            short_title = it.title[:18] or it.conv_id[:8]
-                            prompt_text = f"先生，『{short_title}』已经干完活了，轻触表盘即可听取汇报。"
-                            LOGGER.info("Detected task completion on conv=%s title=%s", it.conv_id[:8], short_title)
-                            audio_url = await self._maybe_tts_url(prompt_text, prefix="alert")
-                            self._latest_pending_alert_id = it.conv_id
-                            self._latest_focused_id = it.conv_id
-                            await self.broadcast({
-                                "type": "task_completed",
-                                "conv_id": it.conv_id,
-                                "title": short_title,
-                                "prompt_text": prompt_text,
-                                "audio_url": audio_url,
-                            })
+                            self._pending_idle_polls[it.conv_id] = 1
+                        elif it.run_state == "idle" and self._pending_idle_polls.get(it.conv_id, 0) > 0:
+                            cnt = self._pending_idle_polls[it.conv_id] + 1
+                            if cnt >= 2:
+                                self._pending_idle_polls.pop(it.conv_id, None)
+                                now_mono = time.monotonic()
+                                last_at = self._last_alert_at.get(it.conv_id, 0.0)
+                                if (now_mono - last_at) < self.alert_cooldown_sec:
+                                    continue
+                                self._last_alert_at[it.conv_id] = now_mono
+                                short_title = it.title[:18] or it.conv_id[:8]
+                                prompt_text = f"先生，『{short_title}』已经干完活了，轻触表盘即可听取汇报。"
+                                LOGGER.info("Detected task completion on conv=%s title=%s", it.conv_id[:8], short_title)
+                                audio_url = await self._maybe_tts_url(prompt_text, prefix="alert")
+                                self._latest_pending_alert_id = it.conv_id
+                                self._latest_focused_id = it.conv_id
+                                await self.broadcast({
+                                    "type": "task_completed",
+                                    "conv_id": it.conv_id,
+                                    "title": short_title,
+                                    "prompt_text": prompt_text,
+                                    "audio_url": audio_url,
+                                })
+                        else:
+                            self._pending_idle_polls.pop(it.conv_id, None)
 
                 if old_sig != new_sig:
                     await self.broadcast({"type": "fleet_update", "data": self._fleet_payload()})
@@ -220,15 +232,19 @@ class WatchCommanderServer:
         if not apk_path.is_file():
             return web.json_response({"available": False})
         st = apk_path.stat()
+        cache = self._apk_sha_cache
+        if cache is not None and cache[0] == st.st_mtime_ns and cache[1] == st.st_size:
+            digest = cache[2]
+        else:
+            def _sha256() -> str:
+                h = hashlib.sha256()
+                with apk_path.open("rb") as f:
+                    for chunk in iter(lambda: f.read(1024 * 256), b""):
+                        h.update(chunk)
+                return h.hexdigest()
 
-        def _sha256() -> str:
-            h = hashlib.sha256()
-            with apk_path.open("rb") as f:
-                for chunk in iter(lambda: f.read(1024 * 256), b""):
-                    h.update(chunk)
-            return h.hexdigest()
-
-        digest = await asyncio.to_thread(_sha256)
+            digest = await asyncio.to_thread(_sha256)
+            self._apk_sha_cache = (st.st_mtime_ns, st.st_size, digest)
         return web.json_response({
             "available": True,
             "filename": apk_path.name,
@@ -307,7 +323,12 @@ class WatchCommanderServer:
     async def handle_action(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "json_object_required"}, status=400)
         action = str(body.get("action") or "").strip().lower()
         conv_id = str(body.get("conv_id") or self._latest_focused_id).strip()
         detailed = bool(body.get("detailed", False))
@@ -317,9 +338,9 @@ class WatchCommanderServer:
 
         if action == "report_text":
             target_hint = str(body.get("target_hint") or body.get("text") or "").strip()
-            item = next((x for x in self.fleet if x.conv_id == conv_id), None) if conv_id else None
-            if item is None and target_hint:
-                item = _extract_target(target_hint, self.fleet, conv_id)
+            item = _extract_target(target_hint, self.fleet, conv_id) if target_hint else None
+            if item is None and conv_id:
+                item = next((x for x in self.fleet if x.conv_id == conv_id), None)
             if item is None and self.fleet:
                 item = self.fleet[0]
             if not item:
@@ -333,7 +354,7 @@ class WatchCommanderServer:
                     "raw_text": "",
                     "summary_text": "先生，目前没有可播报的会话记录。",
                 })
-            raw_reply, step_idx = self.hub.read_latest_reply(item.conv_id)
+            raw_reply, step_idx = await asyncio.to_thread(self.hub.read_latest_reply, item.conv_id)
             self._latest_focused_id = item.conv_id
             self._latest_pending_alert_id = ""
             return web.json_response({
@@ -354,7 +375,7 @@ class WatchCommanderServer:
                 focus_id = ""
                 focus_title = ""
             else:
-                raw_reply, _ = self.hub.read_latest_reply(item.conv_id)
+                raw_reply, _ = await asyncio.to_thread(self.hub.read_latest_reply, item.conv_id)
                 summary = clean_for_speech(raw_reply, detailed=detailed)
                 speech = f"为您播报『{item.title[:18]}』的最新进度：{summary}。要让他继续做什么，直接吩咐就行。"
                 focus_id = item.conv_id
@@ -390,9 +411,9 @@ class WatchCommanderServer:
             prompt = str(body.get("text") or "").strip()
             target_hint = str(body.get("target_hint") or "").strip()
             explicit_cid = str(body.get("conv_id") or "").strip()
-            target = next((x for x in self.fleet if x.conv_id == explicit_cid), None) if explicit_cid else None
-            if target is None and target_hint:
-                target = _extract_target(target_hint, self.fleet, conv_id)
+            target = _extract_target(target_hint, self.fleet, conv_id) if target_hint else None
+            if target is None and explicit_cid:
+                target = next((x for x in self.fleet if x.conv_id == explicit_cid), None)
             if target is None:
                 target = next((x for x in self.fleet if x.conv_id == conv_id), None) or (self.fleet[0] if self.fleet else None)
 
@@ -506,7 +527,7 @@ class WatchCommanderServer:
     async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         if not self._authorized(request):
             raise web.HTTPUnauthorized(text="unauthorized")
-        ws = web.WebSocketResponse(heartbeat=25.0)
+        ws = web.WebSocketResponse(heartbeat=60.0)
         await ws.prepare(request)
         self.ws_clients.add(ws)
         LOGGER.info("Watch WebSocket connected (total=%d)", len(self.ws_clients))

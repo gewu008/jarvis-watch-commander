@@ -73,10 +73,19 @@ class VoiceRecorder {
                 var noiseAccum = 0f
                 var noiseFrames = 0
                 var noiseFloor = 0.006f
+                var errReads = 0
 
                 while (recording) {
                     val read = recorder.read(buf, 0, buf.size)
-                    if (read <= 0) continue
+                    if (read <= 0) {
+                        errReads++
+                        if (errReads >= 25 || (System.currentTimeMillis() - tStart) >= maxDurationMs) {
+                            break
+                        }
+                        runCatching { Thread.sleep(15L) }
+                        continue
+                    }
+                    errReads = 0
 
                     val bb = ByteBuffer.allocate(read * 2).order(ByteOrder.LITTLE_ENDIAN)
                     var sumSq = 0.0
@@ -145,7 +154,7 @@ class VoiceRecorder {
 
             val pcm = pcmOut.toByteArray()
             val shouldDeliver = when {
-                manualStop -> pcm.size >= 8000 // User tapped screen to finish early (>= 0.25s)
+                manualStop -> pcm.size >= 8000 && peakRms >= 0.018f // User tapped early, still require speech energy
                 autoAbortedNoSpeech || !heardSpeech -> false
                 voicedDurationMs < 350L || peakRms < 0.030f -> false // Anti-hallucination energy+duration gate
                 else -> pcm.size >= 6400

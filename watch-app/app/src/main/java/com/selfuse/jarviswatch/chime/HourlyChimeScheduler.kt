@@ -29,6 +29,9 @@ object HourlyChimeScheduler {
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
             add(Calendar.HOUR_OF_DAY, 1)
+            if (Prefs.isQuietHoursEnabled(ctx) && get(Calendar.HOUR_OF_DAY) in 1..6) {
+                set(Calendar.HOUR_OF_DAY, 7)
+            }
         }
         val triggerAt = cal.timeInMillis
         try {

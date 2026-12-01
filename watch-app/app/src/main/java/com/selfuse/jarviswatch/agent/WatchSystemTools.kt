@@ -138,33 +138,75 @@ object WatchSystemTools {
 
         return when (act) {
             "volume_up" -> {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
-                am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_RAISE, 0)
-                JSONObject().put("ok", true).put("action", "volume_up").put("speech", "好的先生，已调高音量。")
+                val res = runCatching {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+                    am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_RAISE, 0)
+                }
+                if (res.isFailure) {
+                    val msg = "先生，调节系统音量受到权限限制，请在手表开启勿扰管理权限。"
+                    JSONObject().put("ok", false).put("need_permission", msg).put("speech", msg)
+                } else {
+                    JSONObject().put("ok", true).put("action", "volume_up").put("speech", "好的先生，已调高音量。")
+                }
             }
             "volume_down" -> {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
-                am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_LOWER, 0)
-                JSONObject().put("ok", true).put("action", "volume_down").put("speech", "好的先生，已调低音量。")
+                val res = runCatching {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+                    am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_LOWER, 0)
+                }
+                if (res.isFailure) {
+                    val msg = "先生，调节系统音量受到权限限制，请在手表开启勿扰管理权限。"
+                    JSONObject().put("ok", false).put("need_permission", msg).put("speech", msg)
+                } else {
+                    JSONObject().put("ok", true).put("action", "volume_down").put("speech", "好的先生，已调低音量。")
+                }
             }
             "set_volume" -> {
                 val pct = levelPercent.coerceIn(0, 100)
-                for (stream in intArrayOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_RING)) {
-                    val max = am.getStreamMaxVolume(stream)
-                    val target = ((pct / 100f) * max).roundToInt().coerceIn(0, max)
-                    am.setStreamVolume(stream, target, 0)
+                val res = runCatching {
+                    for (stream in intArrayOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_RING)) {
+                        val max = am.getStreamMaxVolume(stream)
+                        val target = ((pct / 100f) * max).roundToInt().coerceIn(0, max)
+                        am.setStreamVolume(stream, target, 0)
+                    }
                 }
-                JSONObject().put("ok", true).put("action", "set_volume").put("percent", pct).put("speech", "好的先生，音量已设到百分之${pct}。")
+                if (res.isFailure) {
+                    val msg = "先生，设置音量触发了系统安全限制，请先授予勿扰控制权限。"
+                    JSONObject().put("ok", false).put("need_permission", msg).put("speech", msg)
+                } else {
+                    JSONObject().put("ok", true).put("action", "set_volume").put("percent", pct).put("speech", "好的先生，音量已设到百分之${pct}。")
+                }
             }
             "mute" -> {
-                am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
-                JSONObject().put("ok", true).put("action", "mute").put("speech", "好的先生，手表已调为静音震动。")
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (nm != null && !nm.isNotificationPolicyAccessGranted) {
+                    runCatching { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0) }
+                    val msg = "先生，媒体已静音；若要同时将系统响铃切换为震动，请授予勿扰权限。"
+                    JSONObject().put("ok", true).put("action", "mute_media_only").put("speech", msg)
+                } else {
+                    val res = runCatching {
+                        am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+                    }
+                    if (res.isFailure) {
+                        val msg = "先生，静音操作受系统权限限制。"
+                        JSONObject().put("ok", false).put("need_permission", msg).put("speech", msg)
+                    } else {
+                        JSONObject().put("ok", true).put("action", "mute").put("speech", "好的先生，手表已调为静音震动。")
+                    }
+                }
             }
             "unmute" -> {
-                am.ringerMode = AudioManager.RINGER_MODE_NORMAL
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
-                JSONObject().put("ok", true).put("action", "unmute").put("speech", "好的先生，已恢复响铃声音。")
+                val res = runCatching {
+                    am.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                }
+                if (res.isFailure) {
+                    val msg = "先生，恢复响铃触发了系统安全限制，请先授予勿扰控制权限。"
+                    JSONObject().put("ok", false).put("need_permission", msg).put("speech", msg)
+                } else {
+                    JSONObject().put("ok", true).put("action", "unmute").put("speech", "好的先生，已恢复响铃声音。")
+                }
             }
             "dnd_on", "dnd_off" -> {
                 val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -461,7 +503,11 @@ object WatchSystemTools {
 
         val hasCallPerm = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
         val action = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        val intent = Intent(action, Uri.parse("tel:${Uri.encode(chosenNumber)}"))
+        val dialable = chosenNumber.replace(Regex("[^+0-9*#]"), "")
+        if (dialable.isBlank()) {
+            return JSONObject().put("ok", false).put("error", "号码格式无效").put("speech", "先生，『${chosenName}』的电话号码格式无效。")
+        }
+        val intent = Intent(action, Uri.fromParts("tel", dialable, null))
         val (launched, err) = launchActivitySafe(ctx, intent)
         val speech = when {
             !launched -> "先生，未能调起电话应用呼叫${chosenName}（$err）。"

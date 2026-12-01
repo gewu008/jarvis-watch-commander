@@ -8,6 +8,10 @@ import android.os.Build
 import android.widget.Toast
 
 class InstallResultReceiver : BroadcastReceiver() {
+    companion object {
+        const val ACTION_INSTALL_CONFIRM = "com.selfuse.jarviswatch.ACTION_INSTALL_CONFIRM"
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
@@ -21,6 +25,12 @@ class InstallResultReceiver : BroadcastReceiver() {
                     intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 }
                 if (confirmIntent != null) {
+                    // Forward to foreground MainActivity first to avoid Android 15 BAL blocks
+                    context.sendBroadcast(
+                        Intent(ACTION_INSTALL_CONFIRM)
+                            .setPackage(context.packageName)
+                            .putExtra(Intent.EXTRA_INTENT, confirmIntent)
+                    )
                     confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     runCatching { context.startActivity(confirmIntent) }
                 }

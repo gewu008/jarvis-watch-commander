@@ -1,8 +1,8 @@
-# J.A.R.V.I.S. Watch Commander (`v2.2.0`)
+# J.A.R.V.I.S. Watch Commander (`v2.3.0`)
 
-Ultra-Battery-Saving Local-First Wear OS Voice Commander for **Antigravity IDE**, **Watch/Phone Controls**, and **Google Cloud Vertex AI**.
+Dual-Path Fault-Tolerant, Ultra-Battery-Saving Wear OS Voice Commander for **Antigravity IDE**, **Watch/Phone Controls**, and **Google Cloud Vertex AI**.
 
-面向 **Wear OS（如 Galaxy Watch 8 Classic）** 与桌面端 **Antigravity** 的**极致省电 · 本地极速分流 + 统一单脑语音总管**：默认关闭后台常驻值守（全按需连接，随时可一键开启）、息屏/后台彻底停帧、15/30/0fps 自适应零 GC 渲染、按需动态屏幕常亮、蓝牙 HTTP/2 连接池复用与指数退避夜间休眠；本地指令零云端秒执行，复杂任务走单轮/文本 Vertex AI。
+面向 **Wear OS（如 Galaxy Watch 8 Classic）** 与桌面端 **Antigravity** 的**双通道热备 · 极致省电 · 统一单脑语音总管**：电脑直连与 OTA 自更新全面支持 LAN ↔ 手机蓝牙代理自动无感切换（即使手表开启跨网段 Wi-Fi 也不掉线）；WS 改用请求头 Bearer 鉴权与双轮闲置防抖；默认关闭后台值守并全按需探活。
 
 ---
 

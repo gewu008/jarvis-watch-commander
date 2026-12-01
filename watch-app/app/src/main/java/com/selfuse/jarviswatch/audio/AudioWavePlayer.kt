@@ -8,6 +8,8 @@ import android.media.MediaPlayer
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.min
@@ -17,10 +19,12 @@ import kotlin.math.sqrt
 class AudioWavePlayer {
     @Volatile
     private var playing = false
+    private val playGen = AtomicLong(0L)
     private var track: AudioTrack? = null
     private var mp: MediaPlayer? = null
 
     fun stop() {
+        playGen.incrementAndGet()
         playing = false
         try {
             track?.pause()
@@ -158,42 +162,78 @@ class AudioWavePlayer {
             onComplete()
             return
         }
+        val myGen = playGen.incrementAndGet()
         playing = true
-        try {
-            val tmpFile = File(ctx.cacheDir, "jarvis_reply_tts.mp3")
-            tmpFile.writeBytes(mp3Bytes)
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
+        val doneOnce = AtomicBoolean(false)
+        fun finishOnce() {
+            if (doneOnce.compareAndSet(false, true)) {
+                playing = false
+                onWave(0f, FloatArray(12))
+                onComplete()
+            }
+        }
+
+        thread(start = true, isDaemon = true, name = "JarvisMp3Play") {
+            var localPlayer: MediaPlayer? = null
+            try {
+                if (myGen != playGen.get() || !playing) {
+                    finishOnce()
+                    return@thread
+                }
+                val tmpFile = File(ctx.cacheDir, "jarvis_reply_tts.mp3")
+                tmpFile.writeBytes(mp3Bytes)
+                if (myGen != playGen.get() || !playing) {
+                    finishOnce()
+                    return@thread
+                }
+
+                localPlayer = MediaPlayer()
+                synchronized(this@AudioWavePlayer) {
+                    if (myGen != playGen.get() || !playing) {
+                        runCatching { localPlayer.release() }
+                        finishOnce()
+                        return@thread
+                    }
+                    mp = localPlayer
+                }
+
+                localPlayer.setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ASSISTANT)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
-                setDataSource(tmpFile.absolutePath)
-                setOnCompletionListener {
-                    playing = false
-                    onWave(0f, FloatArray(12))
-                    runCatching { it.release() }
-                    if (mp === it) mp = null
-                    onComplete()
+                localPlayer.setDataSource(tmpFile.absolutePath)
+                localPlayer.setOnCompletionListener { player ->
+                    runCatching { player.release() }
+                    synchronized(this@AudioWavePlayer) {
+                        if (mp === player) mp = null
+                    }
+                    finishOnce()
                 }
-                setOnErrorListener { it, _, _ ->
-                    playing = false
-                    onWave(0f, FloatArray(12))
-                    runCatching { it.release() }
-                    if (mp === it) mp = null
-                    onComplete()
+                localPlayer.setOnErrorListener { player, _, _ ->
+                    runCatching { player.release() }
+                    synchronized(this@AudioWavePlayer) {
+                        if (mp === player) mp = null
+                    }
+                    finishOnce()
                     true
                 }
-                prepare()
-                start()
-            }
-            mp = player
-            thread(start = true, isDaemon = true, name = "JarvisMp3Wave") {
+                localPlayer.prepare()
+                if (myGen != playGen.get() || !playing) {
+                    runCatching { localPlayer.release() }
+                    synchronized(this@AudioWavePlayer) {
+                        if (mp === localPlayer) mp = null
+                    }
+                    finishOnce()
+                    return@thread
+                }
+                localPlayer.start()
+
                 var t = 0f
                 val bands = FloatArray(12)
-                while (playing) {
-                    val active = runCatching { mp?.isPlaying == true }.getOrDefault(false)
+                while (playing && myGen == playGen.get()) {
+                    val active = runCatching { localPlayer.isPlaying }.getOrDefault(false)
                     if (!active && t > 0.4f) break
                     for (i in bands.indices) {
                         bands[i] = (0.30f + 0.56f * abs(sin(t * 1.55f + i * 0.58f))).coerceIn(0f, 1f)
@@ -206,11 +246,13 @@ class AudioWavePlayer {
                         break
                     }
                 }
+            } catch (_: Throwable) {
+                runCatching { localPlayer?.release() }
+                synchronized(this@AudioWavePlayer) {
+                    if (mp === localPlayer) mp = null
+                }
+                finishOnce()
             }
-        } catch (_: Throwable) {
-            playing = false
-            onWave(0f, FloatArray(12))
-            onComplete()
         }
     }
 

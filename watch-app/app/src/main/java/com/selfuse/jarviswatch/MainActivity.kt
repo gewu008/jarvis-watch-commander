@@ -47,9 +47,11 @@ import com.selfuse.jarviswatch.service.WatchDutyService
 import com.selfuse.jarviswatch.ui.CoreState
 import com.selfuse.jarviswatch.ui.JarvisLivingCoreView
 import com.selfuse.jarviswatch.ui.QuickMenuItem
+import com.selfuse.jarviswatch.update.InstallResultReceiver
 import com.selfuse.jarviswatch.update.WatchSelfUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -79,6 +81,10 @@ class MainActivity : AppCompatActivity() {
     private var systemAsrBroken: Boolean = false
     private var lastPartialText: String = ""
     private var lastFleetRefreshMs: Long = 0L
+    private var activeAgentJob: Job? = null
+    private var pendingFallbackRunnable: Runnable? = null
+    private var otaInProgress: Boolean = false
+    private var asrSessionSeq: Int = 0
 
     private var alertCountdownRunnable: Runnable? = null
     private val fleetReturnRunnable = Runnable {
@@ -116,6 +122,18 @@ class MainActivity : AppCompatActivity() {
                         !coreView.showQuickMenu
                     ) {
                         announceIncomingAlert(sender, cat)
+                    }
+                }
+                InstallResultReceiver.ACTION_INSTALL_CONFIRM -> {
+                    val confirmIntent: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                    }
+                    if (confirmIntent != null) {
+                        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { startActivity(confirmIntent) }
                     }
                 }
             }
@@ -249,17 +267,30 @@ class MainActivity : AppCompatActivity() {
             addAction(WatchDutyService.ACTION_FLEET_UPDATE)
             addAction(WatchSystemTools.ACTION_FLASHLIGHT)
             addAction(JarvisNotificationListener.ACTION_INCOMING_ANNOUNCE)
+            addAction(InstallResultReceiver.ACTION_INSTALL_CONFIRM)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(dutyReceiver, filter, RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(dutyReceiver, filter)
         }
-        coreView.wsOnline = WatchDutyService.isWsConnected
+        coreView.wsOnline = WatchDutyService.isWsConnected || CommanderClient.lastPcReachable
         if (Prefs.isHomeDutyEnabled(this) || !VertexAuthClient.hasCredentials(this)) {
             refreshFleet(force = false)
         }
         prewarmVertexToken()
+    }
+
+    private fun cancelInFlightWork() {
+        asrSessionSeq++
+        activeAgentJob?.cancel()
+        activeAgentJob = null
+        pendingFallbackRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingFallbackRunnable = null
+        destroySpeechRecognizer()
+        recorder.stop()
+        player.stop()
+        localSpeaker.stop()
     }
 
     override fun onStop() {
@@ -267,21 +298,18 @@ class MainActivity : AppCompatActivity() {
             unregisterReceiver(dutyReceiver)
         } catch (_: Throwable) {
         }
-        if (asrListening) {
-            asrListening = false
-            destroySpeechRecognizer()
-            if (coreView.coreState == CoreState.LISTENING) {
-                coreView.coreState = CoreState.STANDBY
-            }
+        uiHandler.removeCallbacks(fleetReturnRunnable)
+        alertCountdownRunnable?.let { uiHandler.removeCallbacks(it) }
+        cancelInFlightWork()
+        if (coreView.coreState == CoreState.LISTENING || coreView.coreState == CoreState.SPEAKING) {
+            coreView.coreState = CoreState.STANDBY
         }
         super.onStop()
     }
 
     override fun onDestroy() {
         uiHandler.removeCallbacksAndMessages(null)
-        destroySpeechRecognizer()
-        recorder.stop()
-        player.stop()
+        cancelInFlightWork()
         localSpeaker.shutdown()
         scope.cancel()
         super.onDestroy()
@@ -303,7 +331,7 @@ class MainActivity : AppCompatActivity() {
         startAlertVisualCountdown()
 
         val msg = "先生，${title}已经完成了，轻触表盘即可听取汇报。"
-        speakJarvisMp3OrLocal(topHint = "完工提醒 · $title", text = msg) {
+        speakJarvisMp3OrLocal(topHint = "完工提醒 · $title", text = msg, preserveAlertState = true) {
             if (coreView.coreState == CoreState.SPEAKING) {
                 coreView.coreState = CoreState.STANDBY
             }
@@ -358,9 +386,11 @@ class MainActivity : AppCompatActivity() {
     private fun speakJarvisMp3OrLocal(
         topHint: String,
         text: String,
+        preserveAlertState: Boolean = false,
         onDone: () -> Unit,
     ) {
-        scope.launch {
+        activeAgentJob?.cancel()
+        activeAgentJob = scope.launch {
             val mp3 = if (VertexAuthClient.hasCredentials(this@MainActivity)) {
                 withContext(Dispatchers.IO) {
                     VertexNetworkRouter.acquireSession(this@MainActivity, connectSec = 5L, readSec = 15L, writeSec = 10L).use { netSession ->
@@ -372,9 +402,11 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (recorder.isRecording() || coreView.showQuickMenu || coreView.flashlightOn) return@launch
-            coreView.topHintText = topHint
-            coreView.subtitleText = text
-            coreView.coreState = CoreState.SPEAKING
+            if (!preserveAlertState) {
+                coreView.topHintText = topHint
+                coreView.subtitleText = text
+                coreView.coreState = CoreState.SPEAKING
+            }
             if (mp3 != null) {
                 player.playMp3Bytes(
                     this@MainActivity,
@@ -411,8 +443,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             CoreState.SPEAKING -> {
-                player.stop()
-                localSpeaker.stop()
+                cancelInFlightWork()
                 coreView.coreState = CoreState.STANDBY
             }
             CoreState.ALERT -> {
@@ -471,11 +502,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestManualReport(convId: String, title: String) {
+        cancelInFlightWork()
         coreView.coreState = CoreState.SPEAKING
         coreView.topHintText = "读取『${title.take(10)}』汇报中..."
         coreView.subtitleText = ""
 
-        scope.launch {
+        activeAgentJob = scope.launch {
             val (spoken, mp3) = withContext(Dispatchers.IO) {
                 val rep = CommanderClient.fetchSessionReportText(this@MainActivity, convId = convId)
                 if (rep == null) {
@@ -553,6 +585,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun beginFastSpeechRecognition(topHint: String, preferOnDevice: Boolean) {
         destroySpeechRecognizer()
+        val mySeq = ++asrSessionSeq
         lastPartialText = ""
         asrUsingOnDevice = preferOnDevice
 
@@ -580,16 +613,19 @@ class MainActivity : AppCompatActivity() {
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {
+                if (mySeq != asrSessionSeq) return
                 val level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                 coreView.updateMicRms(level)
             }
 
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {
+                if (mySeq != asrSessionSeq) return
                 coreView.updateMicRms(0f)
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (mySeq != asrSessionSeq) return
                 val partial = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -603,6 +639,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onResults(results: Bundle?) {
+                if (mySeq != asrSessionSeq) return
                 asrListening = false
                 destroySpeechRecognizer()
                 val transcript = results
@@ -619,6 +656,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onError(error: Int) {
+                if (mySeq != asrSessionSeq) return
                 val hadOnDevice = asrUsingOnDevice
                 asrListening = false
                 destroySpeechRecognizer()
@@ -637,7 +675,14 @@ class MainActivity : AppCompatActivity() {
                     systemAsrBroken = true
                 }
                 coreView.coreState = CoreState.STANDBY
-                uiHandler.postDelayed({ startWavRecorder("已切高精度录音 · 请说话") }, 180L)
+                pendingFallbackRunnable?.let { uiHandler.removeCallbacks(it) }
+                val r = Runnable {
+                    if (mySeq == asrSessionSeq) {
+                        startWavRecorder("已切高精度录音 · 请说话")
+                    }
+                }
+                pendingFallbackRunnable = r
+                uiHandler.postDelayed(r, 180L)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -693,11 +738,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleFastTranscript(transcript: String) {
+        activeAgentJob?.cancel()
         coreView.topHintText = "极速分流中..."
         coreView.subtitleText = transcript
         coreView.coreState = CoreState.SPEAKING
 
-        scope.launch {
+        activeAgentJob = scope.launch {
             val fastRes = withContext(Dispatchers.IO) {
                 LocalFastRouter.tryHandle(this@MainActivity, transcript)
             }
@@ -734,13 +780,15 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "尚未同步 Vertex 凭证，请长按菜单拉取", Toast.LENGTH_SHORT).show()
             return
         }
+        activeAgentJob?.cancel()
         pendingAlertConvId = ""
         expectNextStep = false
         val btPrecheck = VertexNetworkRouter.isBluetoothNetworkAvailable(this)
         coreView.topHintText = if (btPrecheck) "Vertex 文本直连思考中..." else "Vertex 寻找蓝牙通道中..."
         coreView.subtitleText = userText
+        coreView.coreState = CoreState.SPEAKING
 
-        scope.launch {
+        activeAgentJob = scope.launch {
             val (reply, ttsMp3) = withContext(Dispatchers.IO) {
                 VertexNetworkRouter.acquireSession(this@MainActivity).use { netSession ->
                     runOnUiThread {
@@ -765,13 +813,15 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "尚未同步 Vertex 凭证，请长按菜单拉取", Toast.LENGTH_SHORT).show()
             return
         }
+        activeAgentJob?.cancel()
         pendingAlertConvId = ""
         expectNextStep = false
         val btPrecheck = VertexNetworkRouter.isBluetoothNetworkAvailable(this)
         coreView.topHintText = if (btPrecheck) "Vertex (手机蓝牙代理) 思考中..." else "Vertex 寻找蓝牙通道中..."
         coreView.subtitleText = ""
+        coreView.coreState = CoreState.SPEAKING
 
-        scope.launch {
+        activeAgentJob = scope.launch {
             val (reply, ttsMp3) = withContext(Dispatchers.IO) {
                 VertexNetworkRouter.acquireSession(this@MainActivity).use { netSession ->
                     runOnUiThread {
@@ -929,7 +979,7 @@ class MainActivity : AppCompatActivity() {
                     pullVertexProvision(showToastIfMissing = false)
                 }
             } else {
-                coreView.wsOnline = WatchDutyService.isWsConnected
+                coreView.wsOnline = WatchDutyService.isWsConnected || CommanderClient.lastPcReachable
             }
         }
     }
@@ -976,40 +1026,53 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkAndSelfUpdate() {
+        if (otaInProgress) {
+            Toast.makeText(this, "正在检查或下载更新，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
+        otaInProgress = true
         coreView.topHintText = "正在检查电脑端更新..."
         coreView.subtitleText = "当前版本 v${BuildConfig.VERSION_NAME}"
         coreView.coreState = CoreState.SPEAKING
         scope.launch {
-            val info = withContext(Dispatchers.IO) { WatchSelfUpdater.fetchApkInfo(this@MainActivity) }
-            if (info == null) {
-                coreView.coreState = CoreState.STANDBY
-                Toast.makeText(this@MainActivity, "未连上电脑总管 (8792)", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            if (!info.available) {
-                coreView.coreState = CoreState.STANDBY
-                Toast.makeText(this@MainActivity, "电脑 releases 目录暂无安装包", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            if (info.versionCode <= BuildConfig.VERSION_CODE) {
-                coreView.coreState = CoreState.STANDBY
-                Toast.makeText(this@MainActivity, "已是最新版本 v${BuildConfig.VERSION_NAME}", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
+            try {
+                val info = withContext(Dispatchers.IO) { WatchSelfUpdater.fetchApkInfo(this@MainActivity) }
+                if (info == null) {
+                    coreView.coreState = CoreState.STANDBY
+                    Toast.makeText(this@MainActivity, "未连上电脑总管 (8792)", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                if (!info.available) {
+                    coreView.coreState = CoreState.STANDBY
+                    Toast.makeText(this@MainActivity, "电脑 releases 目录暂无安装包", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                if (info.versionCode <= BuildConfig.VERSION_CODE) {
+                    coreView.coreState = CoreState.STANDBY
+                    Toast.makeText(this@MainActivity, "已是最新版本 v${BuildConfig.VERSION_NAME}", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
 
-            coreView.topHintText = "发现新版本 v${info.versionName}"
-            coreView.subtitleText = "准备传输 (${info.sizeBytes / 1024 / 1024} MB)..."
-            val res = withContext(Dispatchers.IO) {
-                WatchSelfUpdater.downloadAndInstall(this@MainActivity) { pct ->
-                    runOnUiThread {
-                        coreView.subtitleText = "蓝牙/局域网下载中 $pct%"
-                        coreView.invalidate()
+                coreView.topHintText = "发现新版本 v${info.versionName}"
+                coreView.subtitleText = "准备传输 (${info.sizeBytes / 1024 / 1024} MB)..."
+                val res = withContext(Dispatchers.IO) {
+                    WatchSelfUpdater.downloadAndInstall(
+                        this@MainActivity,
+                        expectedSha256 = info.sha256,
+                        expectedSizeBytes = info.sizeBytes,
+                    ) { pct ->
+                        runOnUiThread {
+                            coreView.subtitleText = "蓝牙/局域网下载中 $pct%"
+                            coreView.invalidate()
+                        }
                     }
                 }
+                coreView.coreState = CoreState.STANDBY
+                val msg = res.getOrElse { "更新失败: ${it.message ?: "unknown"}" }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            } finally {
+                otaInProgress = false
             }
-            coreView.coreState = CoreState.STANDBY
-            val msg = res.getOrElse { "更新失败: ${it.message ?: "unknown"}" }
-            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
         }
     }
 

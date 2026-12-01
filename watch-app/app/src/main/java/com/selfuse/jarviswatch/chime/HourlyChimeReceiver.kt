@@ -5,9 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import com.selfuse.jarviswatch.Prefs
 import java.util.Calendar
+import java.util.concurrent.atomic.AtomicBoolean
 
 class HourlyChimeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -31,38 +34,43 @@ class HourlyChimeReceiver : BroadcastReceiver() {
         val pending = goAsync()
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JarvisWatch:HourlyChime")
+        val done = AtomicBoolean(false)
+        var mp: MediaPlayer? = null
+        val watchdog = Handler(Looper.getMainLooper())
+
+        fun finishOnce() {
+            if (!done.compareAndSet(false, true)) return
+            watchdog.removeCallbacksAndMessages(null)
+            runCatching { mp?.release() }
+            mp = null
+            runCatching { if (wl?.isHeld == true) wl.release() }
+            runCatching { pending.finish() }
+        }
+
+        watchdog.postDelayed({ finishOnce() }, 20_000L)
+
         try {
-            wl?.acquire(25_000L)
+            wl?.acquire(22_000L)
+            val player = MediaPlayer()
+            mp = player
             val afd = context.resources.openRawResourceFd(resId)
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                afd.close()
-                prepare()
-                setOnCompletionListener { player ->
-                    try { player.release() } catch (_: Throwable) {}
-                    try { if (wl?.isHeld == true) wl.release() } catch (_: Throwable) {}
-                    pending.finish()
-                }
-                setOnErrorListener { player, _, _ ->
-                    try { player.release() } catch (_: Throwable) {}
-                    try { if (wl?.isHeld == true) wl.release() } catch (_: Throwable) {}
-                    pending.finish()
-                    true
-                }
-                start()
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            player.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            afd.close()
+            player.setOnCompletionListener { finishOnce() }
+            player.setOnErrorListener { _, _, _ ->
+                finishOnce()
+                true
             }
-            if (!mp.isPlaying) {
-                mp.start()
-            }
+            player.prepare()
+            player.start()
         } catch (_: Throwable) {
-            try { if (wl?.isHeld == true) wl.release() } catch (_: Throwable) {}
-            pending.finish()
+            finishOnce()
         }
     }
 }

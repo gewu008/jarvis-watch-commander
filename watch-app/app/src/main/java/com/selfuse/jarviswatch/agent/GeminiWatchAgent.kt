@@ -447,7 +447,13 @@ object GeminiWatchAgent {
                 val bat = out.optInt("battery_percent", -1)
                 val chg = if (out.optBoolean("charging")) "，充电中" else ""
                 val memos = out.optInt("total_memos", 0)
-                val pc = if (out.optBoolean("pc_bridge_online")) "在线" else "离线"
+                val dutyWs = out.optBoolean("pc_duty_realtime")
+                val pcOnline = out.optBoolean("pc_bridge_online")
+                val pc = when {
+                    dutyWs -> "在线（实时推送）"
+                    pcOnline -> "在线（按需直连）"
+                    else -> "离线"
+                }
                 val notif = if (out.optBoolean("notification_access_enabled")) "已开启" else "未开启"
                 val batPart = if (bat >= 0) "电量百分之${bat}${chg}" else "电量未知"
                 "先生，手表当前${batPart}，本地备忘${memos}条，电脑总管${pc}，通知读取权限${notif}。"
@@ -539,20 +545,22 @@ object GeminiWatchAgent {
         val fallbackLoc = Prefs.getVertexFallbackLocation(ctx)
         val model = Prefs.getVertexModel(ctx)
 
+        var effectiveBody = body
         val primaryUrl = buildEndpointUrl(projectId, primaryLoc, model)
-        var res = postVertex(httpClient, primaryUrl, token, body)
+        var res = postVertex(httpClient, primaryUrl, token, effectiveBody)
 
         val errText = res.exceptionOrNull()?.message.orEmpty()
         if (res.isFailure && errText.contains("400") && errText.contains("thinkingConfig", ignoreCase = true)) {
             val stripped = JSONObject(body.toString())
             stripped.optJSONObject("generationConfig")?.remove("thinkingConfig")
-            res = postVertex(httpClient, primaryUrl, token, stripped)
+            effectiveBody = stripped
+            res = postVertex(httpClient, primaryUrl, token, effectiveBody)
         }
 
         val afterErr = res.exceptionOrNull()?.message.orEmpty()
         if (res.isFailure && afterErr.contains("404") && fallbackLoc.isNotBlank() && fallbackLoc != primaryLoc) {
             val fbUrl = buildEndpointUrl(projectId, fallbackLoc, model)
-            res = postVertex(httpClient, fbUrl, token, body)
+            res = postVertex(httpClient, fbUrl, token, effectiveBody)
         }
         return res
     }
@@ -622,7 +630,8 @@ object GeminiWatchAgent {
 
             "get_pc_session_report" -> {
                 val hint = args.optString("target_hint").trim()
-                val rep = CommanderClient.fetchSessionReportText(ctx, convId = focusedConvId, targetHint = hint)
+                val cid = if (hint.isNotBlank()) "" else focusedConvId
+                val rep = CommanderClient.fetchSessionReportText(ctx, convId = cid, targetHint = hint)
                 if (rep == null) {
                     JSONObject().put("ok", false).put("error", "当前未能连上家里电脑总管")
                 } else if (!rep.ok) {
@@ -643,7 +652,8 @@ object GeminiWatchAgent {
                 if (inst.isBlank()) {
                     JSONObject().put("ok", false).put("error", "指令内容为空")
                 } else {
-                    val (ok, msg) = CommanderClient.dispatchInstruction(ctx, inst, convId = focusedConvId, targetHint = hint)
+                    val cid = if (hint.isNotBlank()) "" else focusedConvId
+                    val (ok, msg) = CommanderClient.dispatchInstruction(ctx, inst, convId = cid, targetHint = hint)
                     JSONObject().put("ok", ok).put("message", msg)
                 }
             }
@@ -755,13 +765,16 @@ object GeminiWatchAgent {
                 val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
                 val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
                 val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+                val dutyWs = WatchDutyService.isWsConnected
+                val pcReachable = dutyWs || CommanderClient.checkHealth(ctx)
                 JSONObject()
                     .put("time", nowStr)
                     .put("battery_percent", pct)
                     .put("charging", charging)
                     .put("unsynced_memos", WatchMemoStore.countUnsynced(ctx))
                     .put("total_memos", WatchMemoStore.listAll(ctx).size)
-                    .put("pc_bridge_online", WatchDutyService.isWsConnected)
+                    .put("pc_bridge_online", pcReachable)
+                    .put("pc_duty_realtime", dutyWs)
                     .put("notification_access_enabled", JarvisNotificationListener.isEnabled(ctx))
                     .put("contacts_permission", ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED)
                     .put("recent_wechat_count", JarvisNotificationListener.getRecent("wechat", 10).size)

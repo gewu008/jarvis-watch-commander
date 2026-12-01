@@ -112,9 +112,17 @@ async def main() -> None:
         headers = {"Authorization": f"Bearer {srv.auth_token}"}
 
         async with TestClient(TestServer(app)) as client:
-            # 2a. Unauthorized guard
+            # 2a. Unauthorized & query-token rejection guard
             resp_unauth = await client.get("/api/provision/vertex")
             assert resp_unauth.status == 401, f"Expected 401, got {resp_unauth.status}"
+            resp_qtok = await client.get(f"/api/provision/vertex?token={srv.auth_token}")
+            assert resp_qtok.status == 401, f"Expected query-string token rejected with 401, got {resp_qtok.status}"
+
+            # 2a-2. Malformed/non-dict JSON returns HTTP 400 (never 500)
+            resp_bad_json = await client.post("/api/action", data="not-json", headers=headers)
+            assert resp_bad_json.status == 400, f"Expected 400 on invalid JSON, got {resp_bad_json.status}"
+            resp_list_json = await client.post("/api/action", json=[1, 2, 3], headers=headers)
+            assert resp_list_json.status == 400, f"Expected 400 on non-dict JSON, got {resp_list_json.status}"
 
             # 2b. Missing file -> configured=false
             resp_missing = await client.get("/api/provision/vertex", headers=headers)
@@ -184,10 +192,10 @@ async def main() -> None:
             magic = await resp_apk_dl.content.readexactly(2)
             assert magic == b"PK", f"Expected ZIP/APK magic PK, got {magic!r}"
 
-            # 2g. Thin JSON bridge actions (report_text, send with target_hint, new_conv, 0 audio_url)
+            # 2g. Thin JSON bridge actions (target_hint overrides stale conv_id, new_conv, 0 audio_url)
             resp_rep = await client.post(
                 "/api/action",
-                json={"action": "report_text", "target_hint": "第1个窗口"},
+                json={"action": "report_text", "conv_id": "conv-beta-2222", "target_hint": "第1个窗口"},
                 headers=headers,
             )
             assert resp_rep.status == 200
@@ -197,7 +205,7 @@ async def main() -> None:
 
             resp_send = await client.post(
                 "/api/action",
-                json={"action": "send", "target_hint": "第2个窗口", "text": "跑一下单测"},
+                json={"action": "send", "conv_id": "conv-alpha-1111", "target_hint": "第2个窗口", "text": "跑一下单测"},
                 headers=headers,
             )
             assert resp_send.status == 200

@@ -242,8 +242,7 @@ class AntigravityHub:
             if cid in seen:
                 continue
             status_str = str(row.get("status") or "").upper()
-            nfi = int(row.get("not_fully_idle") or 0)
-            run_state = "running" if ("RUNNING" in status_str or nfi == 1) else "idle"
+            run_state = "running" if "RUNNING" in status_str else "idle"
             items.append(
                 ConversationItem(
                     conv_id=cid,

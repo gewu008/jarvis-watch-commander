@@ -70,16 +70,14 @@ class JarvisNotificationListener : NotificationListenerService() {
             val text = replyText.trim()
             if (text.isBlank()) return false to "回复内容为空"
             val hint = senderHint.trim().lowercase(Locale.getDefault())
+            if (hint.isBlank()) {
+                return false to "请明确说出要回复给哪位联系人，为防止发错人已取消自动回复"
+            }
 
             val target: NotifRecord? = synchronized(buffer) {
                 val candidates = buffer.asIterable().reversed().filter { it.replyAction != null }
-                if (hint.isBlank()) {
-                    candidates.firstOrNull { it.category == "wechat" } ?: candidates.firstOrNull()
-                } else {
-                    candidates.firstOrNull {
-                        it.sender.lowercase(Locale.getDefault()).contains(hint) ||
-                            it.text.lowercase(Locale.getDefault()).contains(hint)
-                    }
+                candidates.firstOrNull {
+                    it.sender.lowercase(Locale.getDefault()).contains(hint)
                 }
             }
 
