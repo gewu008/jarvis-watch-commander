@@ -1,0 +1,8 @@
+{
+  "name": "J.A.R.V.I.S. Watch All-Conversation Commander",
+  "command": "<PATH_TO_REPO>/.venv/Scripts/python.exe",
+  "args": [
+    "<PATH_TO_REPO>/server/commander_server.py"
+  ],
+  "auto_start": true
+}

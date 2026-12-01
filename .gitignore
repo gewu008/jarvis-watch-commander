@@ -1,0 +1,12 @@
+config.json
+config.local.json
+vertex_sa.local.json
+logs/
+cache/
+.venv/
+__pycache__/
+*.pyc
+watch-app/.gradle/
+watch-app/app/build/
+watch-app/signing/
+releases/*.apk

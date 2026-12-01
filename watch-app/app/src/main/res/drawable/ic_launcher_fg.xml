@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer organic wave ring -->
+    <path
+        android:pathData="M54,20 C73,20 88,35 88,54 C88,73 73,88 54,88 C35,88 20,73 20,54 C20,35 35,20 54,20 Z"
+        android:strokeColor="#22E0F6"
+        android:strokeAlpha="0.55"
+        android:strokeWidth="2.2" />
+    <!-- Optical iris ring -->
+    <path
+        android:pathData="M54,27 C69,27 81,39 81,54 C81,69 69,81 54,81 C39,81 27,69 27,54 C27,39 39,27 54,27 Z"
+        android:strokeColor="#0E889F"
+        android:strokeAlpha="0.85"
+        android:strokeWidth="3.5" />
+    <!-- Pure white geodesic sphere containment ring -->
+    <path
+        android:pathData="M54,34 C65,34 74,43 74,54 C74,65 65,74 54,74 C43,74 34,65 34,54 C34,43 43,34 54,34 Z"
+        android:fillColor="#0C4A58"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.8" />
+    <!-- Crisp geometric geodesic triangles inside -->
+    <path
+        android:pathData="M54,34 L67,44 L67,64 L54,74 L41,64 L41,44 Z M54,34 L54,74 M41,44 L67,64 M67,44 L41,64 M35,54 L73,54"
+        android:strokeColor="#9DF6FF"
+        android:strokeAlpha="0.85"
+        android:strokeWidth="1.0" />
+</vector>

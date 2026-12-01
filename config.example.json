@@ -1,0 +1,27 @@
+{
+  "host": "0.0.0.0",
+  "port": 8792,
+  "proxy": "",
+  "poll_interval_sec": 2.5,
+  "max_fleet": 12,
+  "voice": {
+    "voice_name": "zh-CN-YunjianNeural",
+    "rate": "-3%",
+    "pitch": "-4Hz",
+    "quiet_hours_enabled": true,
+    "quiet_start_hour": 1,
+    "quiet_end_hour": 7
+  },
+  "asr": {
+    "model": "small",
+    "device": "auto",
+    "compute_type": "auto",
+    "beam_size": 3
+  },
+  "vertex": {
+    "location": "global",
+    "fallback_location": "us-central1",
+    "model": "gemini-3-flash-preview",
+    "tts_voice": "cmn-CN-Wavenet-B"
+  }
+}
