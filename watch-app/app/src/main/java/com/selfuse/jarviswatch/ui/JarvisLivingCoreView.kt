@@ -65,6 +65,11 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
     var vertexReady: Boolean = false
     var brainModeTag: String = "auto"
     var localMemoCount: Int = 0
+    var flashlightOn: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
+        }
 
     private val menuCardRect = RectF()
     private val menuCardFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -258,6 +263,15 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (flashlightOn) {
+            canvas.drawColor(Color.WHITE)
+            val cx = width * 0.5f
+            val half = min(cx, height * 0.5f)
+            subPaint.textSize = half * 0.086f
+            subPaint.color = Color.argb(190, 40, 40, 40)
+            canvas.drawText("轻触关闭手电筒", cx, height * 0.86f, subPaint)
+            return
+        }
         canvas.drawColor(Color.BLACK)
 
         val w = width.toFloat()
@@ -573,13 +587,12 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
                 subPaint.textSize = half * 0.088f
                 subPaint.color = Color.argb(230, 148, 244, 252)
                 val memoTag = if (localMemoCount > 0) " · 备忘$localMemoCount" else ""
+                val idleCount = (totalCount - runningCount).coerceAtLeast(0)
                 val statusStr = when {
-                    brainModeTag == "vertex" && vertexReady -> "Vertex 独立大脑$memoTag"
-                    brainModeTag == "vertex" -> "Vertex 未配置凭证"
-                    totalCount > 0 -> "$runningCount 运行 · ${(totalCount - runningCount).coerceAtLeast(0)} 待命$memoTag"
-                    wsOnline -> "总管已联机$memoTag · 轻触说话"
-                    vertexReady -> "Vertex 独立待命$memoTag"
-                    else -> "离线报时待命$memoTag · 轻触说话"
+                    !vertexReady -> "待同步 Vertex 凭证$memoTag"
+                    totalCount > 0 -> "$runningCount 运行 · $idleCount 待命$memoTag"
+                    wsOnline -> "统一大脑 · 总管在线$memoTag"
+                    else -> "Vertex 统一大脑$memoTag"
                 }
                 canvas.drawText(statusStr, cx, cy + half * 0.175f, subPaint)
             }
@@ -631,7 +644,7 @@ class JarvisLivingCoreView(context: Context) : View(context), Choreographer.Fram
 
                 subPaint.textSize = half * 0.080f
                 subPaint.color = Color.argb(220, 155, 228, 236)
-                canvas.drawText("说“要”即可播报 · 轻触暂缓", cx, cy + half * 0.18f, subPaint)
+                canvas.drawText("轻触听取汇报 · 12s 自动待机", cx, cy + half * 0.18f, subPaint)
             }
 
             CoreState.FLEET -> {

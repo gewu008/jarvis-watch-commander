@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,8 @@ LOGGER = setup_logging()
 class WatchCommanderServer:
     def __init__(self) -> None:
         self.cfg, self.auth_token = load_settings()
+        self.enable_local_audio = bool(self.cfg.get("enable_local_audio", False))
+        self.alert_cooldown_sec = float(self.cfg.get("alert_cooldown_sec") or 90.0)
         self.tts = JarvisTtsEngine(CACHE_TTS_DIR, self.cfg)
         self.asr = JarvisAsrEngine(self.cfg)
         self.hub = AntigravityHub(max_fleet=int(self.cfg.get("max_fleet") or 12))
@@ -37,11 +40,18 @@ class WatchCommanderServer:
         self.ws_clients: set[web.WebSocketResponse] = set()
         self.fleet: list[ConversationItem] = []
         self._last_states: dict[str, tuple[str, int]] = {}
+        self._last_alert_at: dict[str, float] = {}
         self._watcher_primed = False
         self._tasks: list[asyncio.Task[Any]] = []
         self._latest_focused_id = ""
         self._latest_pending_alert_id = ""
         self.vertex_sa_path = VERTEX_SA_LOCAL_PATH
+
+    async def _maybe_tts_url(self, speech: str, prefix: str) -> str:
+        if not self.enable_local_audio:
+            return ""
+        wav_path = await self.tts.synthesize_wav(speech, prefix=prefix)
+        return f"/api/audio/{wav_path.name}"
 
     def _authorized(self, request: web.Request) -> bool:
         auth = request.headers.get("Authorization", "")
@@ -58,7 +68,7 @@ class WatchCommanderServer:
             "ts": int(datetime.now().timestamp() * 1000),
             "running_count": running,
             "total_count": len(self.fleet),
-            "asr_device": self.asr.device_used,
+            "asr_device": self.asr.device_used if self.enable_local_audio else "disabled",
             "conversations": [it.to_dict(i + 1) for i, it in enumerate(self.fleet)],
         }
 
@@ -100,10 +110,15 @@ class WatchCommanderServer:
 
                         # Trigger proactive alert when a worker conversation transitions RUNNING -> IDLE!
                         if prev_state == "running" and it.run_state == "idle":
+                            now_mono = time.monotonic()
+                            last_at = self._last_alert_at.get(it.conv_id, 0.0)
+                            if (now_mono - last_at) < self.alert_cooldown_sec:
+                                continue
+                            self._last_alert_at[it.conv_id] = now_mono
                             short_title = it.title[:18] or it.conv_id[:8]
-                            prompt_text = f"先生，『{short_title}』已经干完活了，需要为您播报详细汇报吗？"
+                            prompt_text = f"先生，『{short_title}』已经干完活了，轻触表盘即可听取汇报。"
                             LOGGER.info("Detected task completion on conv=%s title=%s", it.conv_id[:8], short_title)
-                            wav_path = await self.tts.synthesize_wav(prompt_text, prefix="alert")
+                            audio_url = await self._maybe_tts_url(prompt_text, prefix="alert")
                             self._latest_pending_alert_id = it.conv_id
                             self._latest_focused_id = it.conv_id
                             await self.broadcast({
@@ -111,7 +126,7 @@ class WatchCommanderServer:
                                 "conv_id": it.conv_id,
                                 "title": short_title,
                                 "prompt_text": prompt_text,
-                                "audio_url": f"/api/audio/{wav_path.name}",
+                                "audio_url": audio_url,
                             })
 
                 if old_sig != new_sig:
@@ -128,7 +143,8 @@ class WatchCommanderServer:
             "service": "jarvis-watch-commander",
             "pid": os.getpid(),
             "antigravity_connected": bool(self.hub.ls_address),
-            "asr_device": self.asr.device_used,
+            "enable_local_audio": self.enable_local_audio,
+            "asr_device": self.asr.device_used if self.enable_local_audio else "disabled",
             "ws_clients": len(self.ws_clients),
         })
 
@@ -250,6 +266,8 @@ class WatchCommanderServer:
     async def handle_voice(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
+        if not self.enable_local_audio:
+            return web.json_response({"error": "local_audio_disabled"}, status=503)
         wav_bytes = await request.read()
         focus_id = request.headers.get("X-Focus-Conv-Id", "").strip() or self._latest_focused_id
         pending_id = request.headers.get("X-Pending-Alert-Id", "").strip() or self._latest_pending_alert_id
@@ -297,6 +315,38 @@ class WatchCommanderServer:
         assert self.session is not None
         self.fleet = await self.hub.list_fleet(self.session)
 
+        if action == "report_text":
+            target_hint = str(body.get("target_hint") or body.get("text") or "").strip()
+            item = next((x for x in self.fleet if x.conv_id == conv_id), None) if conv_id else None
+            if item is None and target_hint:
+                item = _extract_target(target_hint, self.fleet, conv_id)
+            if item is None and self.fleet:
+                item = self.fleet[0]
+            if not item:
+                return web.json_response({
+                    "ok": False,
+                    "conv_id": "",
+                    "title": "",
+                    "workspace": "",
+                    "run_state": "idle",
+                    "step_count": 0,
+                    "raw_text": "",
+                    "summary_text": "先生，目前没有可播报的会话记录。",
+                })
+            raw_reply, step_idx = self.hub.read_latest_reply(item.conv_id)
+            self._latest_focused_id = item.conv_id
+            self._latest_pending_alert_id = ""
+            return web.json_response({
+                "ok": True,
+                "conv_id": item.conv_id,
+                "title": _short_title(item),
+                "workspace": item.workspace_name,
+                "run_state": item.run_state,
+                "step_count": step_idx or item.step_count,
+                "raw_text": raw_reply[:3500],
+                "summary_text": clean_for_speech(raw_reply, detailed=True),
+            })
+
         if action == "report":
             item = next((x for x in self.fleet if x.conv_id == conv_id), None) or (self.fleet[0] if self.fleet else None)
             if not item:
@@ -311,11 +361,11 @@ class WatchCommanderServer:
                 focus_title = item.title[:18]
                 self._latest_focused_id = focus_id
                 self._latest_pending_alert_id = ""
-            wav_path = await self.tts.synthesize_wav(speech, prefix="report")
+            audio_url = await self._maybe_tts_url(speech, prefix="report")
             return web.json_response({
                 "intent": "report",
                 "speech": speech,
-                "audio_url": f"/api/audio/{wav_path.name}",
+                "audio_url": audio_url,
                 "focus_conv_id": focus_id,
                 "focus_title": focus_title,
                 "auto_listen": bool(focus_id),
@@ -328,24 +378,56 @@ class WatchCommanderServer:
         if action == "chime":
             now = datetime.now()
             speech = f"先生，现在是{format_time_cn(now)}。{pick_hourly_text(now.hour)}"
-            wav_path = await self.tts.synthesize_wav(speech, prefix="chime_now")
+            audio_url = await self._maybe_tts_url(speech, prefix="chime_now")
             return web.json_response({
                 "intent": "time",
                 "speech": speech,
-                "audio_url": f"/api/audio/{wav_path.name}",
+                "audio_url": audio_url,
                 "auto_listen": False,
             })
 
         if action == "send":
             prompt = str(body.get("text") or "").strip()
-            ok, detail = await self.hub.send_message(conv_id, prompt)
-            speech = "收到，先生。指令已送达原窗口并继续执行。" if ok else f"发送失败：{clean_for_speech(detail)}"
-            wav_path = await self.tts.synthesize_wav(speech, prefix="send")
+            target_hint = str(body.get("target_hint") or "").strip()
+            explicit_cid = str(body.get("conv_id") or "").strip()
+            target = next((x for x in self.fleet if x.conv_id == explicit_cid), None) if explicit_cid else None
+            if target is None and target_hint:
+                target = _extract_target(target_hint, self.fleet, conv_id)
+            if target is None:
+                target = next((x for x in self.fleet if x.conv_id == conv_id), None) or (self.fleet[0] if self.fleet else None)
+
+            if not prompt:
+                return web.json_response({"ok": False, "speech": "指令内容不能为空。", "audio_url": ""})
+            if not target:
+                return web.json_response({"ok": False, "speech": "没有找到可用的 Antigravity 窗口。", "audio_url": ""})
+
+            ok, detail = await self.hub.send_message(target.conv_id, prompt)
+            if ok:
+                self._latest_focused_id = target.conv_id
+            target_title = _short_title(target)
+            speech = f"收到，先生。指令已送达『{target_title}』并继续执行。" if ok else f"发送失败：{clean_for_speech(detail)}"
+            audio_url = await self._maybe_tts_url(speech, prefix="send")
             return web.json_response({
                 "ok": ok,
                 "speech": speech,
-                "audio_url": f"/api/audio/{wav_path.name}",
-                "focus_conv_id": conv_id,
+                "audio_url": audio_url,
+                "focus_conv_id": target.conv_id,
+                "focus_title": target_title,
+                "auto_listen": False,
+            })
+
+        if action == "new_conv":
+            prompt = str(body.get("text") or body.get("prompt") or "").strip()
+            if not prompt:
+                return web.json_response({"ok": False, "speech": "新窗口任务内容不能为空。", "audio_url": ""})
+            ok, detail = await self.hub.new_conversation(prompt)
+            speech = "收到，先生。已为您开启新的 Antigravity 会话并开始执行。" if ok else f"新开窗口失败：{clean_for_speech(detail)}"
+            audio_url = await self._maybe_tts_url(speech, prefix="new_conv")
+            return web.json_response({
+                "ok": ok,
+                "detail": detail,
+                "speech": speech,
+                "audio_url": audio_url,
                 "auto_listen": False,
             })
 
@@ -368,13 +450,13 @@ class WatchCommanderServer:
 
             if not clean_memos:
                 speech = "先生，手表本地目前没有待同步的新备忘录。"
-                wav_path = await self.tts.synthesize_wav(speech, prefix="memos_empty")
+                audio_url = await self._maybe_tts_url(speech, prefix="memos_empty")
                 return web.json_response({
                     "ok": True,
                     "synced_count": 0,
                     "intent": "sync_memos",
                     "speech": speech,
-                    "audio_url": f"/api/audio/{wav_path.name}",
+                    "audio_url": audio_url,
                     "auto_listen": False,
                 })
 
@@ -407,13 +489,13 @@ class WatchCommanderServer:
                 speech = f"抱歉先生，同步手表备忘录失败：{clean_for_speech(detail)}"
                 synced_count = 0
 
-            wav_path = await self.tts.synthesize_wav(speech, prefix="sync_memos")
+            audio_url = await self._maybe_tts_url(speech, prefix="sync_memos")
             return web.json_response({
                 "ok": ok,
                 "synced_count": synced_count,
                 "intent": "sync_memos",
                 "speech": speech,
-                "audio_url": f"/api/audio/{wav_path.name}",
+                "audio_url": audio_url,
                 "focus_conv_id": target_cid,
                 "focus_title": target_title,
                 "auto_listen": False,
@@ -442,8 +524,8 @@ class WatchCommanderServer:
         import aiohttp
 
         self.session = aiohttp.ClientSession()
-        # Warm up RTX 4060 Ti ASR in background thread so first voice query has zero cold-start lag
-        asyncio.create_task(asyncio.to_thread(self.asr.ensure_loaded))
+        if self.enable_local_audio:
+            asyncio.create_task(asyncio.to_thread(self.asr.ensure_loaded))
         self._tasks.append(asyncio.create_task(self._watcher_loop()))
 
     async def on_cleanup(self, app: web.Application) -> None:

@@ -97,6 +97,7 @@ async def main() -> None:
         dummy_wav = _write_dummy_wav(tmp / "reply.wav")
 
         srv = WatchCommanderServer()
+        srv.enable_local_audio = False
         srv.hub = mock_hub  # type: ignore[assignment]
         srv.session = object()
         srv.vertex_sa_path = tmp / "nonexistent_vertex_sa.json"
@@ -183,7 +184,38 @@ async def main() -> None:
             magic = await resp_apk_dl.content.readexactly(2)
             assert magic == b"PK", f"Expected ZIP/APK magic PK, got {magic!r}"
 
-    print("2. HTTP /api/provision/vertex, sync_memos, and /api/apk/* tests passed.")
+            # 2g. Thin JSON bridge actions (report_text, send with target_hint, new_conv, 0 audio_url)
+            resp_rep = await client.post(
+                "/api/action",
+                json={"action": "report_text", "target_hint": "第1个窗口"},
+                headers=headers,
+            )
+            assert resp_rep.status == 200
+            d_rep = await resp_rep.json()
+            assert d_rep.get("ok") is True and d_rep.get("conv_id") == "conv-alpha-1111"
+            assert "测试完成" in (d_rep.get("summary_text") or "")
+
+            resp_send = await client.post(
+                "/api/action",
+                json={"action": "send", "target_hint": "第2个窗口", "text": "跑一下单测"},
+                headers=headers,
+            )
+            assert resp_send.status == 200
+            d_send = await resp_send.json()
+            assert d_send.get("ok") is True and d_send.get("audio_url") == ""
+            assert mock_hub.sent[-1] == ("conv-beta-2222", "跑一下单测")
+
+            resp_new = await client.post(
+                "/api/action",
+                json={"action": "new_conv", "text": "清理临时缓存"},
+                headers=headers,
+            )
+            assert resp_new.status == 200
+            d_new = await resp_new.json()
+            assert d_new.get("ok") is True and d_new.get("audio_url") == ""
+            assert mock_hub.created == ["清理临时缓存"]
+
+    print("2. HTTP /api/provision/vertex, sync_memos, /api/apk/*, and JSON-bridge tests passed.")
     print("ALL PHASE-2 SERVER TESTS PASSED.")
 
 

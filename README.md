@@ -1,8 +1,8 @@
-# J.A.R.V.I.S. Watch Commander
+# J.A.R.V.I.S. Watch Commander (`v2.0.0`)
 
-Dual-Brain Wear OS Voice Commander for **Antigravity IDE** + Standalone **Google Cloud Vertex AI Agent**.
+Unified Single-Brain Wear OS Voice Commander for **Antigravity IDE**, **Watch/Phone Controls**, and **Google Cloud Vertex AI**.
 
-面向 **Wear OS（如 Galaxy Watch 8 Classic）** 与桌面端 **Antigravity** 的**双脑语音总管**：在家直连电脑总管调度多会话窗口，出门或独立运行时自动通过手机蓝牙代理直连 Google Cloud Vertex AI（Gemini + Cloud TTS）。
+面向 **Wear OS（如 Galaxy Watch 8 Classic）** 与桌面端 **Antigravity** 的**统一单脑语音总管**：以 Watch 端 Vertex AI（Gemini + Cloud TTS MP3）作为唯一核心大脑，彻底免除电脑显卡显存占用与本地 WAV 音频推流（零爆音），通过 18 项原生工具兼顾桌面多窗口调度、手表硬件控制、手机通讯录拨号、微信/来电通知轻声提醒与正文按需语音播报。
 
 ---
 
@@ -11,19 +11,20 @@ Dual-Brain Wear OS Voice Commander for **Antigravity IDE** + Standalone **Google
 ```text
 ┌───────────────────────────────────────────────────────────────────────────┐
 │                         Wear OS Watch App (Kotlin)                        │
-│  • 60fps Geodesic-Fluid Core + 44-Blade Optical Acoustic Shutter          │
-│  • Rotary Bezel 3-Slot Carousel Menu + Adaptive Long-Sentence VAD (45s)   │
-│  • On-Device RS256 OAuth2 + Local-Only Memos + Bluetooth OTA Self-Updater │
+│  • Unified Vertex AI Brain (gemini-3-flash-preview + Cloud TTS MP3)       │
+│  • 60fps Geodesic-Fluid Core + Rotary Bezel 3-Slot Carousel Menu          │
+│  • Triple Anti-Hallucination Gate + 45s Long-Sentence Adaptive VAD        │
+│  • 18 Tools: PC Hub + Local Memos + Watch Controls + Contacts/Call +      │
+│              RAM-Only WeChat/Call Notifications + Bluetooth OTA Updater   │
 └───────────────┬───────────────────────────────────────────┬───────────────┘
-                │ Home LAN / Wi-Fi / Companion Bridge       │ TRANSPORT_BLUETOOTH (Phone Proxy)
+                │ Thin JSON Bridge (Phone LAN / Wi-Fi)      │ TRANSPORT_BLUETOOTH (Phone Proxy)
                 ▼                                           ▼
 ┌───────────────────────────────────────┐   ┌───────────────────────────────┐
-│  PC Sidecar Commander (Python 3.12)   │   │  Google Cloud Vertex AI       │
-│  • faster-whisper (CUDA/CPU) ASR      │   │  • Gemini Multimodal Audio    │
-│  • ConversationService + agentapi Hub │   │  • Function Calling + Search  │
-│  • Edge-TTS + PyAV 24kHz PCM WAV      │   │  • Cloud TTS (MP3/LINEAR16)   │
-│  • Token-Gated Provision & APK OTA    │   └───────────────────────────────┘
-└───────────────────────────────────────┘
+│  PC Sidecar Bridge (Python 3.12)      │   │  Google Cloud Vertex AI       │
+│  • ConversationService + agentapi Hub │   │  • Gemini Multimodal Audio    │
+│  • 0 MB GPU VRAM (local audio optional│   │  • Function Calling + Search  │
+│  • Token-Gated Provision & APK OTA    │   │  • Cloud TTS MP3 (No Crackle) │
+└───────────────────────────────────────┘   └───────────────────────────────┘
 ```
 
 ---

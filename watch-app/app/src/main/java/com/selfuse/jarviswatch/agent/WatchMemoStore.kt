@@ -101,6 +101,13 @@ object WatchMemoStore {
         val list = loadInternal(ctx)
         if (list.isEmpty()) return 0
 
+        val qLow = q.lowercase(Locale.getDefault())
+        if (q.contains("全部") || q.contains("所有") || q.contains("清空") || qLow == "all") {
+            val total = list.size
+            saveInternal(ctx, emptyList())
+            return total
+        }
+
         if (q.contains("最新") || q.contains("最后")) {
             list.removeAt(list.lastIndex)
             saveInternal(ctx, list)

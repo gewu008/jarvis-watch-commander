@@ -53,6 +53,16 @@ data class SyncMemosResult(
     val focusTitle: String,
 )
 
+data class PcReportResult(
+    val ok: Boolean,
+    val convId: String,
+    val title: String,
+    val workspace: String,
+    val runState: String,
+    val summaryText: String,
+    val rawText: String,
+)
+
 object CommanderClient {
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
@@ -233,6 +243,89 @@ object CommanderClient {
             }
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    fun fetchSessionReportText(
+        ctx: Context,
+        convId: String = "",
+        targetHint: String = "",
+    ): PcReportResult? {
+        val payload = JSONObject().apply {
+            put("action", "report_text")
+            put("conv_id", convId)
+            put("target_hint", targetHint)
+        }.toString()
+        val req = Request.Builder()
+            .url("${Prefs.getServerUrl(ctx)}/api/action")
+            .header("Authorization", "Bearer ${Prefs.getAuthToken(ctx)}")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        return try {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                PcReportResult(
+                    ok = obj.optBoolean("ok", false),
+                    convId = obj.optString("conv_id", ""),
+                    title = obj.optString("title", ""),
+                    workspace = obj.optString("workspace", ""),
+                    runState = obj.optString("run_state", "idle"),
+                    summaryText = obj.optString("summary_text", ""),
+                    rawText = obj.optString("raw_text", ""),
+                )
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun dispatchInstruction(
+        ctx: Context,
+        instruction: String,
+        convId: String = "",
+        targetHint: String = "",
+    ): Pair<Boolean, String> {
+        val payload = JSONObject().apply {
+            put("action", "send")
+            put("conv_id", convId)
+            put("target_hint", targetHint)
+            put("text", instruction)
+        }.toString()
+        val req = Request.Builder()
+            .url("${Prefs.getServerUrl(ctx)}/api/action")
+            .header("Authorization", "Bearer ${Prefs.getAuthToken(ctx)}")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        return try {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return false to "HTTP ${resp.code}"
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                obj.optBoolean("ok", false) to obj.optString("speech", "")
+            }
+        } catch (_: Throwable) {
+            false to "未能连接电脑总管"
+        }
+    }
+
+    fun createNewSession(ctx: Context, prompt: String): Pair<Boolean, String> {
+        val payload = JSONObject().apply {
+            put("action", "new_conv")
+            put("text", prompt)
+        }.toString()
+        val req = Request.Builder()
+            .url("${Prefs.getServerUrl(ctx)}/api/action")
+            .header("Authorization", "Bearer ${Prefs.getAuthToken(ctx)}")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        return try {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return false to "HTTP ${resp.code}"
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                obj.optBoolean("ok", false) to obj.optString("speech", "")
+            }
+        } catch (_: Throwable) {
+            false to "未能连接电脑总管"
         }
     }
 

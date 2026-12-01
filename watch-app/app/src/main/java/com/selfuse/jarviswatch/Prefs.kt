@@ -15,6 +15,7 @@ object Prefs {
     private const val KEY_VERTEX_FALLBACK_LOCATION = "vertex_fallback_location"
     private const val KEY_VERTEX_MODEL = "vertex_model"
     private const val KEY_VERTEX_TTS_VOICE = "vertex_tts_voice"
+    private const val KEY_WECHAT_ANNOUNCE = "wechat_announce_enabled"
 
     const val BRAIN_AUTO = "auto"
     const val BRAIN_VERTEX = "vertex"
@@ -57,6 +58,12 @@ object Prefs {
 
     fun setQuietHoursEnabled(ctx: Context, enabled: Boolean) {
         sp(ctx).edit().putBoolean(KEY_QUIET_HOURS, enabled).apply()
+    }
+
+    fun isWechatAnnounceEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_WECHAT_ANNOUNCE, true)
+
+    fun setWechatAnnounceEnabled(ctx: Context, enabled: Boolean) {
+        sp(ctx).edit().putBoolean(KEY_WECHAT_ANNOUNCE, enabled).apply()
     }
 
     fun getBrainMode(ctx: Context): String {

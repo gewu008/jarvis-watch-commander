@@ -21,6 +21,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "proxy": "",
     "poll_interval_sec": 2.5,
     "max_fleet": 12,
+    "enable_local_audio": False,
+    "alert_cooldown_sec": 90,
     "voice": {
         "voice_name": "zh-CN-YunjianNeural",
         "rate": "-3%",

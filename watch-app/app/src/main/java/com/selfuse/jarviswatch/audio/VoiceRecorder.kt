@@ -47,6 +47,8 @@ class VoiceRecorder {
             val pcmOut = ByteArrayOutputStream(sampleRate * 8)
             var heardSpeech = false
             var autoAbortedNoSpeech = false
+            var voicedDurationMs = 0L
+            var peakRms = 0f
             try {
                 recorder = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -86,6 +88,7 @@ class VoiceRecorder {
                     pcmOut.write(bb.array())
 
                     val rms = sqrt(sumSq / read).toFloat()
+                    if (rms > peakRms) peakRms = rms
                     val level = (rms * 8.5f).coerceIn(0f, 1f)
                     onRms(level)
 
@@ -109,6 +112,7 @@ class VoiceRecorder {
                     if (rms > speechThreshold) {
                         heardSpeech = true
                         lastSpeechAt = now
+                        voicedDurationMs += (read * 1000L) / sampleRate
                     }
 
                     if (elapsed >= maxDurationMs) break
@@ -141,6 +145,7 @@ class VoiceRecorder {
             val shouldDeliver = when {
                 manualStop -> pcm.size >= 8000 // User tapped screen to finish early (>= 0.25s)
                 autoAbortedNoSpeech || !heardSpeech -> false
+                voicedDurationMs < 350L || peakRms < 0.030f -> false // Anti-hallucination energy+duration gate
                 else -> pcm.size >= 6400
             }
             if (!shouldDeliver) {

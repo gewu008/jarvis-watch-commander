@@ -1,11 +1,14 @@
 package com.selfuse.jarviswatch.agent
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.BatteryManager
 import android.provider.AlarmClock
 import android.util.Base64
+import androidx.core.content.ContextCompat
 import com.selfuse.jarviswatch.Prefs
 import com.selfuse.jarviswatch.net.CommanderClient
 import com.selfuse.jarviswatch.service.WatchDutyService
@@ -30,6 +33,7 @@ data class AgentReply(
     val usedTools: List<String> = emptyList(),
     val errorHint: String = "",
     val transportLabel: String = "",
+    val silentNoSpeech: Boolean = false,
 )
 
 object GeminiWatchAgent {
@@ -38,14 +42,32 @@ object GeminiWatchAgent {
     private const val MAX_HISTORY_TURNS = 6
 
     private val systemPrompt = """
-        你是钢铁侠风格的智能手表管家“贾维斯”（J.A.R.V.I.S.），运行在用户的 Galaxy Watch 8 Classic 上。
-        称呼用户为“先生”，用简洁、沉稳、自然的中文口语回答。
-        每次回答严格控制在 2 到 4 句短句之内（不超过 140 字），禁止输出 Markdown 符号、代码块、列表编号或网址。
-        工具使用规范：
-        1. 记事、备忘、待办：调用 add_watch_memo / list_watch_memos / delete_watch_memo。
-        2. 手表备忘录默认只存本地，绝不擅自同步；只有当用户明确语音要求“同步给电脑 / 发给窗口”时才调用 sync_memos_to_pc。
-        3. 需要查询新闻、天气、实时数据或百科知识时，调用 web_search。
-        4. 设置倒计时调用 set_watch_timer；查询电量时间或本地备忘数量调用 get_watch_status。
+        你是钢铁侠风格的智能手表管家“贾维斯”（J.A.R.V.I.S.），运行在用户的 Galaxy Watch 8 Classic 上，称呼用户为“先生”。
+        用简洁、沉稳、自然的中文口语回复，每次控制在 2 到 4 句短句之内（不超过 140 字），禁止输出 Markdown 符号、代码块、列表编号或网址。
+
+        【铁律 · 严禁幻觉编造】
+        - 如果音频里没有清晰、明确的中文或英文人声指令（例如只有空白、风噪、键盘声或含糊杂音），必须立刻只输出 `[NO_SPEECH]`，绝对禁止脑补任何问题，严禁擅自调用工具或虚构备忘录！
+
+        【统一工具路由】
+        1. 电脑端 Antigravity 多窗口总管：
+           - 问“谁在干活 / 窗口进度” -> list_pc_sessions
+           - 听某窗口汇报 -> get_pc_session_report
+           - 让某窗口继续干下一步 / 发指令 -> dispatch_pc_instruction
+           - 新开电脑任务窗口 -> create_pc_session
+        2. 手表本地备忘录（严格只存本地，绝不自动同步）：
+           - 记事 / 删除 / 查 / 清空全部 -> add_watch_memo / list_watch_memos / delete_watch_memo
+           - 仅当用户明确语音要求“把备忘录同步给电脑”时 -> sync_memos_to_pc
+        3. 手表系统控制：
+           - 倒计时 / 闹钟 -> set_watch_timer / set_watch_alarm
+           - 音量 / 静音 / 勿扰 -> control_watch_audio
+           - 亮度 / 手电筒 / 音乐播放切歌 / 打开健康天气找手机或设置 -> control_watch_display_and_media
+           - 查电量 / 时间 / 备忘数 / 通知服务与电脑连接状态 -> get_watch_status
+        4. 手机通讯录、电话与微信通知：
+           - 查电话号码 -> search_contacts
+           - 打电话（多名候选时先念出让先生确认） -> make_phone_call
+           - 问“谁发微信了 / 未接来电 / 念一下微信内容” -> get_recent_notifications
+           - 回复某人微信或短信 -> reply_notification
+        5. 实时资讯、天气、汇率或百科 -> web_search
     """.trimIndent()
 
     fun processVoice(
@@ -107,7 +129,7 @@ object GeminiWatchAgent {
                             },
                         )
                     )
-                    put(JSONObject().put("text", "请听取这段语音指令，必要时调用工具后以贾维斯口吻直接回答先生。"))
+                    put(JSONObject().put("text", "请仔细辨别这段音频里是否有清晰的人声指令；若无清晰语音请只回复 [NO_SPEECH]。若有清晰指令则按需调用工具后以贾维斯口吻回答先生。"))
                 },
             )
         }
@@ -115,7 +137,7 @@ object GeminiWatchAgent {
 
         val usedTools = mutableListOf<String>()
         var lastError = ""
-        for (round in 0 until 3) {
+        for (round in 0 until 4) {
             val body = JSONObject().apply {
                 put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
                 put("contents", contents)
@@ -123,7 +145,7 @@ object GeminiWatchAgent {
                 put(
                     "generationConfig",
                     JSONObject().apply {
-                        put("temperature", 0.4)
+                        put("temperature", 0.35)
                         put("maxOutputTokens", 450)
                         put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                     },
@@ -157,13 +179,16 @@ object GeminiWatchAgent {
             }
 
             if (functionCalls.isEmpty()) {
-                val spoken = cleanSpokenText(textBuf.toString())
+                val rawOut = textBuf.toString().trim()
+                if (usedTools.isEmpty() && rawOut.contains("[NO_SPEECH]")) {
+                    return AgentReply(ok = true, speech = "", usedTools = usedTools, transportLabel = transport, silentNoSpeech = true)
+                }
+                val spoken = cleanSpokenText(rawOut)
                 val finalSpeech = spoken.ifBlank { "先生，我已经处理妥当。" }
                 recordHistory(usedTools, finalSpeech)
                 return AgentReply(true, finalSpeech, usedTools, transportLabel = transport)
             }
 
-            // Append model tool-call turn and execute each declared tool locally
             contents.put(
                 JSONObject().apply {
                     put("role", "model")
@@ -197,6 +222,62 @@ object GeminiWatchAgent {
         return AgentReply(false, "先生，处理链路略复杂已先行中止，请再试一次。", usedTools, lastError, transport)
     }
 
+    /**
+     * Summarize a PC Antigravity session's text output cleanly via Gemini (zero PC audio/GPU).
+     */
+    fun summarizeTextWithGemini(
+        ctx: Context,
+        title: String,
+        rawText: String,
+        session: VertexNetSession,
+    ): String {
+        val clipped = rawText.trim().take(2600)
+        if (clipped.isBlank()) return "先生，『$title』目前暂无可播报的文字输出。"
+        val token = VertexAuthClient.getAccessToken(ctx, session.client).getOrNull()
+            ?: return "为您汇报『$title』：${clipped.take(180)}"
+        val projectId = VertexAuthClient.getProjectId(ctx)
+        if (projectId.isBlank()) return "为您汇报『$title』：${clipped.take(180)}"
+
+        val body = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put(
+                            "parts",
+                            JSONArray().put(
+                                JSONObject().put(
+                                    "text",
+                                    "请扮演手表管家贾维斯，把电脑窗口『$title』的最新工作输出精炼成 2 到 4 句自然口语汇报给先生（不要念代码、文件路径或 Markdown 符号）：\n\n$clipped"
+                                )
+                            )
+                        )
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("temperature", 0.3)
+                    put("maxOutputTokens", 280)
+                    put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                },
+            )
+        }
+        val res = callVertexWithFallback(ctx, session.client, token, projectId, body)
+        if (res.isFailure) return "为您汇报『$title』：${clipped.take(180)}"
+        val parts = res.getOrThrow()
+            .optJSONArray("candidates")?.optJSONObject(0)
+            ?.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
+        val sb = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val t = parts.optJSONObject(i)?.optString("text").orEmpty()
+            if (t.isNotBlank()) sb.append(t)
+        }
+        return cleanSpokenText(sb.toString()).ifBlank { "『$title』已处理完成。" }
+    }
+
     private fun recordHistory(usedTools: List<String>, replyText: String) {
         val userTag = if (usedTools.isEmpty()) "(语音指令)" else "(语音指令，曾调用工具: ${usedTools.joinToString(",")})"
         synchronized(textHistory) {
@@ -227,7 +308,6 @@ object GeminiWatchAgent {
         val primaryUrl = buildEndpointUrl(projectId, primaryLoc, model)
         var res = postVertex(httpClient, primaryUrl, token, body)
 
-        // Retry without thinkingConfig if model/endpoint rejects that optional config field
         val errText = res.exceptionOrNull()?.message.orEmpty()
         if (res.isFailure && errText.contains("400") && errText.contains("thinkingConfig", ignoreCase = true)) {
             val stripped = JSONObject(body.toString())
@@ -235,7 +315,6 @@ object GeminiWatchAgent {
             res = postVertex(httpClient, primaryUrl, token, stripped)
         }
 
-        // Retry on regional fallback (e.g. us-central1) if global returns 404
         val afterErr = res.exceptionOrNull()?.message.orEmpty()
         if (res.isFailure && afterErr.contains("404") && fallbackLoc.isNotBlank() && fallbackLoc != primaryLoc) {
             val fbUrl = buildEndpointUrl(projectId, fallbackLoc, model)
@@ -282,6 +361,70 @@ object GeminiWatchAgent {
         focusedConvId: String,
     ): JSONObject {
         return when (name) {
+            // === 1. PC Antigravity Commander Tools ===
+            "list_pc_sessions" -> {
+                val fleetRes = CommanderClient.fetchFleet(ctx)
+                if (fleetRes == null) {
+                    JSONObject().put("ok", false).put("error", "当前未能连上家里电脑总管，仅可执行手表与手机端操作")
+                } else {
+                    val arr = JSONArray()
+                    fleetRes.second.forEach { s ->
+                        arr.put(
+                            JSONObject()
+                                .put("index", s.index)
+                                .put("title", s.title)
+                                .put("workspace", s.workspace)
+                                .put("run_state", s.runState)
+                                .put("step_count", s.stepCount)
+                        )
+                    }
+                    JSONObject()
+                        .put("ok", true)
+                        .put("running_count", fleetRes.first)
+                        .put("total_count", fleetRes.second.size)
+                        .put("sessions", arr)
+                }
+            }
+
+            "get_pc_session_report" -> {
+                val hint = args.optString("target_hint").trim()
+                val rep = CommanderClient.fetchSessionReportText(ctx, convId = focusedConvId, targetHint = hint)
+                if (rep == null) {
+                    JSONObject().put("ok", false).put("error", "当前未能连上家里电脑总管")
+                } else if (!rep.ok) {
+                    JSONObject().put("ok", false).put("error", rep.summaryText.ifBlank { "未找到指定窗口" })
+                } else {
+                    JSONObject()
+                        .put("ok", true)
+                        .put("title", rep.title)
+                        .put("run_state", rep.runState)
+                        .put("summary_text", rep.summaryText)
+                        .put("raw_excerpt", rep.rawText.take(1500))
+                }
+            }
+
+            "dispatch_pc_instruction" -> {
+                val hint = args.optString("target_hint").trim()
+                val inst = args.optString("instruction").trim()
+                if (inst.isBlank()) {
+                    JSONObject().put("ok", false).put("error", "指令内容为空")
+                } else {
+                    val (ok, msg) = CommanderClient.dispatchInstruction(ctx, inst, convId = focusedConvId, targetHint = hint)
+                    JSONObject().put("ok", ok).put("message", msg)
+                }
+            }
+
+            "create_pc_session" -> {
+                val prompt = args.optString("prompt").trim()
+                if (prompt.isBlank()) {
+                    JSONObject().put("ok", false).put("error", "新窗口任务内容为空")
+                } else {
+                    val (ok, msg) = CommanderClient.createNewSession(ctx, prompt)
+                    JSONObject().put("ok", ok).put("message", msg)
+                }
+            }
+
+            // === 2. Watch Local Memos ===
             "add_watch_memo" -> {
                 val content = args.optString("content").trim()
                 if (content.isBlank()) {
@@ -344,6 +487,7 @@ object GeminiWatchAgent {
                 }
             }
 
+            // === 3. Watch Hardware & Controls ===
             "set_watch_timer" -> {
                 val seconds = args.optInt("seconds", 60).coerceIn(5, 86400)
                 val label = args.optString("label").trim().ifBlank { "贾维斯倒计时" }
@@ -360,6 +504,25 @@ object GeminiWatchAgent {
                 JSONObject().put("ok", started).put("seconds", seconds).put("label", label)
             }
 
+            "set_watch_alarm" -> {
+                val hour = args.optInt("hour", 8)
+                val minute = args.optInt("minute", 0)
+                val label = args.optString("label")
+                WatchSystemTools.setWatchAlarm(ctx, hour, minute, label)
+            }
+
+            "control_watch_audio" -> {
+                val action = args.optString("action")
+                val level = args.optInt("level_percent", -1)
+                WatchSystemTools.controlAudio(ctx, action, level)
+            }
+
+            "control_watch_display_and_media" -> {
+                val action = args.optString("action")
+                val value = args.optString("value")
+                WatchSystemTools.controlDisplayAndMedia(ctx, action, value)
+            }
+
             "get_watch_status" -> {
                 val batIntent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
                 val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
@@ -374,10 +537,61 @@ object GeminiWatchAgent {
                     .put("charging", charging)
                     .put("unsynced_memos", WatchMemoStore.countUnsynced(ctx))
                     .put("total_memos", WatchMemoStore.listAll(ctx).size)
-                    .put("home_lan_ws_connected", WatchDutyService.isWsConnected)
-                    .put("brain_mode", Prefs.getBrainMode(ctx))
+                    .put("pc_bridge_online", WatchDutyService.isWsConnected)
+                    .put("notification_access_enabled", JarvisNotificationListener.isEnabled(ctx))
+                    .put("contacts_permission", ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED)
+                    .put("recent_wechat_count", JarvisNotificationListener.getRecent("wechat", 10).size)
             }
 
+            // === 4. Phone Contacts, Calling & Mirrored Notifications ===
+            "search_contacts" -> {
+                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                    JSONObject().put("ok", false).put("need_permission", "手表尚未获得通讯录权限")
+                } else {
+                    val q = args.optString("name_query")
+                    val list = WatchSystemTools.searchContacts(ctx, q)
+                    val arr = JSONArray()
+                    list.forEach { arr.put(JSONObject().put("name", it.name).put("number", it.number)) }
+                    JSONObject().put("ok", true).put("count", list.size).put("contacts", arr)
+                }
+            }
+
+            "make_phone_call" -> {
+                val q = args.optString("query")
+                WatchSystemTools.makePhoneCall(ctx, q)
+            }
+
+            "get_recent_notifications" -> {
+                if (!JarvisNotificationListener.isEnabled(ctx)) {
+                    JSONObject().put("ok", false).put("need_permission", "尚未开启通知读取权限，可对手表说打开通知权限设置")
+                } else {
+                    val filter = args.optString("filter", "all")
+                    val limit = args.optInt("limit", 5)
+                    val list = JarvisNotificationListener.getRecent(filter, limit)
+                    val arr = JSONArray()
+                    list.forEach { rec ->
+                        arr.put(
+                            JSONObject()
+                                .put("category", rec.category)
+                                .put("app", rec.appLabel)
+                                .put("sender", rec.sender)
+                                .put("text", rec.text)
+                                .put("time", JarvisNotificationListener.formatTime(rec.timestampMs))
+                                .put("can_reply", rec.replyAction != null)
+                        )
+                    }
+                    JSONObject().put("ok", true).put("count", list.size).put("notifications", arr)
+                }
+            }
+
+            "reply_notification" -> {
+                val sender = args.optString("sender_hint")
+                val reply = args.optString("reply_text")
+                val (ok, msg) = JarvisNotificationListener.replyToSender(ctx, sender, reply)
+                JSONObject().put("ok", ok).put("message", msg)
+            }
+
+            // === 5. Cloud Web Search ===
             "web_search" -> {
                 val q = args.optString("query").trim()
                 runGoogleSearchTool(ctx, httpClient, token, projectId, q)
@@ -387,9 +601,6 @@ object GeminiWatchAgent {
         }
     }
 
-    /**
-     * Separate clean Vertex call with googleSearch grounding only (avoids mixing googleSearch + functionDeclarations).
-     */
     private fun runGoogleSearchTool(
         ctx: Context,
         httpClient: OkHttpClient,
@@ -436,64 +647,112 @@ object GeminiWatchAgent {
 
     private fun buildToolDeclarations(): JSONArray {
         val decls = JSONArray()
+        // PC Commander tools (4)
+        decls.put(fnSchema("list_pc_sessions", "查询电脑 Antigravity 当前活跃的会话窗口与运行状态（谁在干活）", JSONObject(), emptyList()))
         decls.put(
             fnSchema(
-                name = "add_watch_memo",
-                desc = "在手表本地私密备忘录新增一条记录（仅本地保存，不会自动发给电脑）",
-                props = JSONObject().put("content", propStr("备忘录内容")),
-                required = listOf("content"),
+                "get_pc_session_report",
+                "读取电脑某个 Antigravity 窗口的最新工作成果用于口头汇报",
+                JSONObject().put("target_hint", propStr("窗口序号如1或第2个窗口，或关键词，空则取当前焦点窗口")),
+                emptyList(),
             )
         )
         decls.put(
             fnSchema(
-                name = "list_watch_memos",
-                desc = "读取手表本地保存的全部备忘录",
-                props = JSONObject(),
-                required = emptyList(),
+                "dispatch_pc_instruction",
+                "向电脑指定或当前 Antigravity 窗口发送下一步指令继续执行",
+                JSONObject()
+                    .put("instruction", propStr("要执行的下一步具体指令"))
+                    .put("target_hint", propStr("窗口序号或标题关键词，无指定则发给当前焦点窗口")),
+                listOf("instruction"),
             )
         )
         decls.put(
             fnSchema(
-                name = "delete_watch_memo",
-                desc = "按关键词或序号删除手表本地备忘录",
-                props = JSONObject().put("query", propStr("序号如1或第1条，或关键词、最新")),
-                required = listOf("query"),
+                "create_pc_session",
+                "在电脑 Antigravity 新开一个独立对话窗口并开始执行任务",
+                JSONObject().put("prompt", propStr("新窗口要执行的任务描述")),
+                listOf("prompt"),
             )
         )
+
+        // Watch Local Memos (4)
+        decls.put(fnSchema("add_watch_memo", "在手表本地新增一条备忘录（仅本地保存，不会自动同步）", JSONObject().put("content", propStr("备忘内容")), listOf("content")))
+        decls.put(fnSchema("list_watch_memos", "查看手表本地保存的全部备忘录", JSONObject(), emptyList()))
+        decls.put(fnSchema("delete_watch_memo", "删除手表本地备忘录（传入全部或清空可清空所有条）", JSONObject().put("query", propStr("序号、关键词、最新，或 全部/清空")), listOf("query")))
+        decls.put(fnSchema("sync_memos_to_pc", "仅当用户明确语音要求把手表备忘录同步给电脑时调用", JSONObject().put("target_hint", propStr("目标窗口提示或新开窗口，可留空")), emptyList()))
+
+        // Watch Controls (5)
         decls.put(
             fnSchema(
-                name = "sync_memos_to_pc",
-                desc = "仅当用户明确语音下令把手表备忘录同步发送给电脑窗口时才调用",
-                props = JSONObject().put("target_hint", propStr("目标窗口提示或新开窗口，无指定可留空")),
-                required = emptyList(),
-            )
-        )
-        decls.put(
-            fnSchema(
-                name = "set_watch_timer",
-                desc = "在手表本地设置倒计时提醒",
-                props = JSONObject()
+                "set_watch_timer",
+                "在手表本地设置倒计时提醒",
+                JSONObject()
                     .put("seconds", JSONObject().put("type", "INTEGER").put("description", "倒计时秒数"))
                     .put("label", propStr("提醒事项名称")),
-                required = listOf("seconds"),
+                listOf("seconds"),
             )
         )
         decls.put(
             fnSchema(
-                name = "get_watch_status",
-                desc = "查询手表当前时间、电量、本地备忘数量及联网大脑模式",
-                props = JSONObject(),
-                required = emptyList(),
+                "set_watch_alarm",
+                "在手表设置指定时间的闹钟",
+                JSONObject()
+                    .put("hour", JSONObject().put("type", "INTEGER").put("description", "小时 0-23"))
+                    .put("minute", JSONObject().put("type", "INTEGER").put("description", "分钟 0-59"))
+                    .put("label", propStr("闹钟备注")),
+                listOf("hour", "minute"),
             )
         )
         decls.put(
             fnSchema(
-                name = "web_search",
-                desc = "通过 Google 搜索最新天气、新闻、汇率、事实百科等互联网实时信息",
-                props = JSONObject().put("query", propStr("搜索问题或关键词")),
-                required = listOf("query"),
+                "control_watch_audio",
+                "控制手表音量、静音或勿扰模式",
+                JSONObject()
+                    .put("action", propStr("volume_up / volume_down / set_volume / mute / unmute / dnd_on / dnd_off"))
+                    .put("level_percent", JSONObject().put("type", "INTEGER").put("description", "当 action 为 set_volume 时的百分比 0-100")),
+                listOf("action"),
             )
         )
+        decls.put(
+            fnSchema(
+                "control_watch_display_and_media",
+                "控制手电筒、屏幕亮度、蓝牙音乐控制或打开手表应用与设置页",
+                JSONObject()
+                    .put("action", propStr("brightness_up / brightness_down / set_brightness / flashlight_on / flashlight_off / media_play_pause / media_next / media_prev / open_app"))
+                    .put("value", propStr("亮度百分比(5-100)，或 open_app 的目标：health / weather / calendar / find_my_phone / wifi / bluetooth / notif_settings / settings")),
+                listOf("action"),
+            )
+        )
+        decls.put(fnSchema("get_watch_status", "查询手表时间、电量、本地备忘条数、权限状态及电脑在线状态", JSONObject(), emptyList()))
+
+        // Phone Contacts, Calling & Notifications (4)
+        decls.put(fnSchema("search_contacts", "在手表已同步的手机通讯录里按姓名或号码查找电话", JSONObject().put("name_query", propStr("联系人姓名关键词或号码")), listOf("name_query")))
+        decls.put(fnSchema("make_phone_call", "按姓名查找联系人或直接用号码通过手机蓝牙拨打电话", JSONObject().put("query", propStr("联系人姓名或电话号码")), listOf("query")))
+        decls.put(
+            fnSchema(
+                "get_recent_notifications",
+                "查询手表镜像收到的最新微信消息、未接来电或短信通知并准备播报",
+                JSONObject()
+                    .put("filter", propStr("all / wechat / phone / sms，默认 wechat 或 all"))
+                    .put("limit", JSONObject().put("type", "INTEGER").put("description", "返回条数，默认5")),
+                emptyList(),
+            )
+        )
+        decls.put(
+            fnSchema(
+                "reply_notification",
+                "通过官方通知快捷回复通道回复微信或短信",
+                JSONObject()
+                    .put("sender_hint", propStr("发信人名称关键词，可留空取最新一条"))
+                    .put("reply_text", propStr("要发送的回复文字")),
+                listOf("reply_text"),
+            )
+        )
+
+        // Web Search (1)
+        decls.put(fnSchema("web_search", "通过 Google 搜索最新天气、新闻、汇率、事实百科等实时信息", JSONObject().put("query", propStr("搜索问题或关键词")), listOf("query")))
+
         return JSONArray().put(JSONObject().put("functionDeclarations", decls))
     }
 
