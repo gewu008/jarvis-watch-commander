@@ -34,6 +34,7 @@ data class AgentReply(
     val errorHint: String = "",
     val transportLabel: String = "",
     val silentNoSpeech: Boolean = false,
+    val fastLocalSpeech: Boolean = false,
 )
 
 object GeminiWatchAgent {
@@ -47,6 +48,9 @@ object GeminiWatchAgent {
 
         【铁律 · 严禁幻觉编造】
         - 如果音频里没有清晰、明确的中文或英文人声指令（例如只有空白、风噪、键盘声或含糊杂音），必须立刻只输出 `[NO_SPEECH]`，绝对禁止脑补任何问题，严禁擅自调用工具或虚构备忘录！
+
+        【铁律 · 绝不谎报】
+        - 若工具返回 ok=false 或 exact=false，必须如实向先生说明失败原因或实际打开的降级页面，绝对禁止谎称已打开或已完成！
 
         【统一工具路由】
         1. 电脑端 Antigravity 多窗口总管：
@@ -133,8 +137,104 @@ object GeminiWatchAgent {
                 },
             )
         }
+        val userTurnIndex = contents.length()
         contents.put(userTurn)
 
+        return runVertexAgentLoop(
+            ctx = ctx,
+            httpClient = httpClient,
+            token = token,
+            projectId = projectId,
+            contents = contents,
+            userTurnIndex = userTurnIndex,
+            stripAudioAfterRound0 = true,
+            focusedConvId = focusedConvId,
+            transport = transport,
+        )
+    }
+
+    /**
+     * Text-only entry point used after on-device ASR already transcribed speech locally.
+     * Avoids uploading WAV audio over Bluetooth completely.
+     */
+    fun processText(
+        ctx: Context,
+        userText: String,
+        focusedConvId: String = "",
+        session: VertexNetSession? = null,
+    ): AgentReply {
+        val clean = userText.trim()
+        if (clean.isBlank()) {
+            return AgentReply(ok = true, speech = "", silentNoSpeech = true)
+        }
+        if (session == null) {
+            return VertexNetworkRouter.acquireSession(ctx).use { s ->
+                processText(ctx, clean, focusedConvId, s)
+            }
+        }
+
+        val httpClient = session.client
+        val transport = session.transportLabel
+        val tokenRes = VertexAuthClient.getAccessToken(ctx, httpClient)
+        if (tokenRes.isFailure) {
+            val msg = tokenRes.exceptionOrNull()?.message ?: "凭证不可用"
+            return AgentReply(false, "先生，走${transport}连接大脑未就绪：$msg", errorHint = msg, transportLabel = transport)
+        }
+        val token = tokenRes.getOrThrow()
+        val projectId = VertexAuthClient.getProjectId(ctx)
+        if (projectId.isBlank()) {
+            return AgentReply(false, "先生，未读取到 GCP 项目编号。", errorHint = "missing_project", transportLabel = transport)
+        }
+
+        val contents = JSONArray()
+        synchronized(textHistory) {
+            for ((uText, aText) in textHistory) {
+                contents.put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", uText)))
+                    }
+                )
+                contents.put(
+                    JSONObject().apply {
+                        put("role", "model")
+                        put("parts", JSONArray().put(JSONObject().put("text", aText)))
+                    }
+                )
+            }
+        }
+        val userTurnIndex = contents.length()
+        contents.put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", clean)))
+            }
+        )
+
+        return runVertexAgentLoop(
+            ctx = ctx,
+            httpClient = httpClient,
+            token = token,
+            projectId = projectId,
+            contents = contents,
+            userTurnIndex = userTurnIndex,
+            stripAudioAfterRound0 = false,
+            focusedConvId = focusedConvId,
+            transport = transport,
+        )
+    }
+
+    private fun runVertexAgentLoop(
+        ctx: Context,
+        httpClient: OkHttpClient,
+        token: String,
+        projectId: String,
+        contents: JSONArray,
+        userTurnIndex: Int,
+        stripAudioAfterRound0: Boolean,
+        focusedConvId: String,
+        transport: String,
+    ): AgentReply {
         val usedTools = mutableListOf<String>()
         var lastError = ""
         for (round in 0 until 4) {
@@ -186,7 +286,13 @@ object GeminiWatchAgent {
                 val spoken = cleanSpokenText(rawOut)
                 val finalSpeech = spoken.ifBlank { "先生，我已经处理妥当。" }
                 recordHistory(usedTools, finalSpeech)
-                return AgentReply(true, finalSpeech, usedTools, transportLabel = transport)
+                return AgentReply(
+                    ok = true,
+                    speech = finalSpeech,
+                    usedTools = usedTools,
+                    transportLabel = transport,
+                    fastLocalSpeech = finalSpeech.length <= 28,
+                )
             }
 
             contents.put(
@@ -196,11 +302,13 @@ object GeminiWatchAgent {
                 }
             )
             val responseParts = JSONArray()
+            val executedPairs = ArrayList<Pair<String, JSONObject>>(functionCalls.size)
             for (fc in functionCalls) {
                 val fnName = fc.optString("name").trim()
                 val args = fc.optJSONObject("args") ?: JSONObject()
                 usedTools.add(fnName)
                 val toolOut = executeTool(ctx, httpClient, token, projectId, fnName, args, focusedConvId)
+                executedPairs.add(fnName to toolOut)
                 responseParts.put(
                     JSONObject().put(
                         "functionResponse",
@@ -217,9 +325,135 @@ object GeminiWatchAgent {
                     put("parts", responseParts)
                 }
             )
+
+            // 1-round deterministic short-circuit: avoid wasting a 2nd Vertex round-trip for straightforward confirmations
+            if (round == 0) {
+                val shortSpeech = buildShortCircuitSpeech(executedPairs)
+                if (!shortSpeech.isNullOrBlank()) {
+                    recordHistory(usedTools, shortSpeech)
+                    return AgentReply(
+                        ok = true,
+                        speech = shortSpeech,
+                        usedTools = usedTools,
+                        transportLabel = transport,
+                        fastLocalSpeech = shortSpeech.length <= 52,
+                    )
+                }
+            }
+
+            // Strip heavy WAV inlineData before Round 2 so Bluetooth never re-uploads audio
+            if (stripAudioAfterRound0 && round == 0 && userTurnIndex >= 0 && userTurnIndex < contents.length()) {
+                contents.put(
+                    userTurnIndex,
+                    JSONObject().apply {
+                        put("role", "user")
+                        put(
+                            "parts",
+                            JSONArray().put(
+                                JSONObject().put(
+                                    "text",
+                                    "(先生的语音指令已解析并执行工具，请直接根据下方工具结果以贾维斯口吻简洁如实汇报。)"
+                                )
+                            ),
+                        )
+                    }
+                )
+            }
         }
 
         return AgentReply(false, "先生，处理链路略复杂已先行中止，请再试一次。", usedTools, lastError, transport)
+    }
+
+    private fun buildShortCircuitSpeech(executedPairs: List<Pair<String, JSONObject>>): String? {
+        if (executedPairs.isEmpty()) return null
+        val parts = ArrayList<String>(executedPairs.size)
+        for ((fnName, out) in executedPairs) {
+            val s = formatDeterministicToolSpeech(fnName, out) ?: return null
+            if (s.isNotBlank()) parts.add(s)
+        }
+        return if (parts.isEmpty()) null else parts.joinToString(" ")
+    }
+
+    private fun formatDeterministicToolSpeech(fnName: String, out: JSONObject): String? {
+        return when (fnName) {
+            "control_watch_display_and_media" -> {
+                val s = out.optString("speech").trim()
+                if (s.isNotBlank()) {
+                    s
+                } else if (out.has("flashlight")) {
+                    if (out.optBoolean("flashlight")) "已为您打开屏幕手电筒，轻触屏幕可关闭。" else "好的先生，已关闭手电筒。"
+                } else if (out.has("brightness_percent")) {
+                    "好的先生，屏幕亮度已调至百分之${out.optInt("brightness_percent")}。"
+                } else if (out.optBoolean("ok")) {
+                    "好的先生，已执行手表显示或媒体控制。"
+                } else {
+                    out.optString("error").ifBlank { "先生，手表控制未能完成。" }
+                }
+            }
+            "control_watch_audio" -> {
+                val s = out.optString("speech").trim()
+                if (s.isNotBlank()) {
+                    s
+                } else if (out.optBoolean("ok")) {
+                    "好的先生，已调节手表音频设置。"
+                } else {
+                    out.optString("need_permission").ifBlank {
+                        out.optString("error").ifBlank { "先生，音频设置未能完成。" }
+                    }
+                }
+            }
+            "set_watch_timer", "set_watch_alarm" -> {
+                val s = out.optString("speech").trim()
+                if (s.isNotBlank()) s else if (out.optBoolean("ok")) "好的先生，提醒已设置。" else "先生，未能设置提醒。"
+            }
+            "add_watch_memo" -> {
+                if (out.optBoolean("ok")) {
+                    "好的先生，已记入手表本地备忘，当前未同步共有${out.optInt("unsynced_count")}条。"
+                } else {
+                    out.optString("error").ifBlank { "先生，备忘记录失败。" }
+                }
+            }
+            "delete_watch_memo" -> {
+                val removed = out.optInt("removed_count")
+                val rem = out.optInt("remaining")
+                if (removed > 0) "好的先生，已删除${removed}条备忘，本地还剩${rem}条。" else "先生，本地没有找到匹配的备忘录。"
+            }
+            "sync_memos_to_pc" -> {
+                if (out.optBoolean("ok")) {
+                    val cnt = out.optInt("synced_count")
+                    if (cnt == 0) {
+                        "先生，本地没有待同步的新备忘录。"
+                    } else {
+                        val t = out.optString("target_title").ifBlank { "电脑窗口" }
+                        "好的先生，已将${cnt}条本地备忘同步给『${t}』。"
+                    }
+                } else {
+                    out.optString("message").ifBlank { "先生，当前未能连上电脑总管，备忘录已保留在本地。" }
+                }
+            }
+            "dispatch_pc_instruction", "create_pc_session", "reply_notification" -> {
+                val msg = out.optString("message").trim()
+                if (out.optBoolean("ok")) {
+                    msg.ifBlank { "好的先生，指令已执行。" }
+                } else {
+                    "先生，未能完成操作：${msg.ifBlank { out.optString("error").ifBlank { "未知原因" } }}"
+                }
+            }
+            "make_phone_call" -> {
+                val s = out.optString("speech").trim()
+                if (s.isNotBlank()) s else null
+            }
+            "get_watch_status" -> {
+                val bat = out.optInt("battery_percent", -1)
+                val chg = if (out.optBoolean("charging")) "，充电中" else ""
+                val memos = out.optInt("total_memos", 0)
+                val pc = if (out.optBoolean("pc_bridge_online")) "在线" else "离线"
+                val notif = if (out.optBoolean("notification_access_enabled")) "已开启" else "未开启"
+                val batPart = if (bat >= 0) "电量百分之${bat}${chg}" else "电量未知"
+                "先生，手表当前${batPart}，本地备忘${memos}条，电脑总管${pc}，通知读取权限${notif}。"
+            }
+            else -> null
+        }
     }
 
     /**
@@ -489,19 +723,9 @@ object GeminiWatchAgent {
 
             // === 3. Watch Hardware & Controls ===
             "set_watch_timer" -> {
-                val seconds = args.optInt("seconds", 60).coerceIn(5, 86400)
-                val label = args.optString("label").trim().ifBlank { "贾维斯倒计时" }
-                val started = runCatching {
-                    val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                        putExtra(AlarmClock.EXTRA_LENGTH, seconds)
-                        putExtra(AlarmClock.EXTRA_MESSAGE, label)
-                        putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    ctx.startActivity(intent)
-                    true
-                }.getOrDefault(false)
-                JSONObject().put("ok", started).put("seconds", seconds).put("label", label)
+                val seconds = args.optInt("seconds", 60)
+                val label = args.optString("label")
+                WatchSystemTools.setWatchTimer(ctx, seconds, label)
             }
 
             "set_watch_alarm" -> {

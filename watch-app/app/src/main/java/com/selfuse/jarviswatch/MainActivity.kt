@@ -14,6 +14,9 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.GestureDetector
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -25,10 +28,12 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.InputDeviceCompat
 import androidx.core.view.MotionEventCompat
 import androidx.core.view.ViewConfigurationCompat
+import com.selfuse.jarviswatch.agent.AgentReply
 import com.selfuse.jarviswatch.agent.CloudSpeechClient
 import com.selfuse.jarviswatch.agent.GeminiWatchAgent
 import com.selfuse.jarviswatch.agent.JarvisNotificationListener
 import com.selfuse.jarviswatch.agent.LocalFallbackSpeaker
+import com.selfuse.jarviswatch.agent.LocalFastRouter
 import com.selfuse.jarviswatch.agent.VertexAuthClient
 import com.selfuse.jarviswatch.agent.VertexNetworkRouter
 import com.selfuse.jarviswatch.agent.WatchMemoStore
@@ -66,6 +71,13 @@ class MainActivity : AppCompatActivity() {
     private var pendingAlertConvId: String = ""
     private var expectNextStep: Boolean = false
     private var bezelAccum = 0f
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var asrListening: Boolean = false
+    private var asrUsingOnDevice: Boolean = false
+    private var onDeviceAsrBroken: Boolean = false
+    private var systemAsrBroken: Boolean = false
+    private var lastPartialText: String = ""
 
     private var alertCountdownRunnable: Runnable? = null
     private val fleetReturnRunnable = Runnable {
@@ -116,6 +128,7 @@ class MainActivity : AppCompatActivity() {
 
         coreView = JarvisLivingCoreView(this)
         setContentView(coreView)
+        localSpeaker.warmUp()
         syncMenuLabels()
 
         val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
@@ -222,11 +235,19 @@ class MainActivity : AppCompatActivity() {
             unregisterReceiver(dutyReceiver)
         } catch (_: Throwable) {
         }
+        if (asrListening) {
+            asrListening = false
+            destroySpeechRecognizer()
+            if (coreView.coreState == CoreState.LISTENING) {
+                coreView.coreState = CoreState.STANDBY
+            }
+        }
         super.onStop()
     }
 
     override fun onDestroy() {
         uiHandler.removeCallbacksAndMessages(null)
+        destroySpeechRecognizer()
         recorder.stop()
         player.stop()
         localSpeaker.shutdown()
@@ -350,7 +371,12 @@ class MainActivity : AppCompatActivity() {
 
         when (coreView.coreState) {
             CoreState.LISTENING -> {
-                recorder.stop(userInitiated = true)
+                if (asrListening) {
+                    asrListening = false
+                    runCatching { speechRecognizer?.stopListening() }
+                } else {
+                    recorder.stop(userInitiated = true)
+                }
             }
             CoreState.SPEAKING -> {
                 player.stop()
@@ -466,6 +492,144 @@ class MainActivity : AppCompatActivity() {
         }
         player.stop()
         localSpeaker.stop()
+
+        if (Prefs.isFastAsrEnabled(this)) {
+            val canOnDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(this) }.getOrDefault(false) &&
+                !onDeviceAsrBroken
+            val canSystem = runCatching { SpeechRecognizer.isRecognitionAvailable(this) }.getOrDefault(false) &&
+                !systemAsrBroken
+            if (canOnDevice || canSystem) {
+                beginFastSpeechRecognition(topHint, preferOnDevice = canOnDevice)
+                return
+            }
+        }
+        startWavRecorder(topHint)
+    }
+
+    private fun destroySpeechRecognizer() {
+        asrListening = false
+        val rec = speechRecognizer
+        speechRecognizer = null
+        if (rec != null) {
+            runCatching { rec.cancel() }
+            runCatching { rec.destroy() }
+        }
+    }
+
+    private fun beginFastSpeechRecognition(topHint: String, preferOnDevice: Boolean) {
+        destroySpeechRecognizer()
+        lastPartialText = ""
+        asrUsingOnDevice = preferOnDevice
+
+        val sr = runCatching {
+            if (preferOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(this)
+            }
+        }.getOrNull()
+
+        if (sr == null) {
+            if (preferOnDevice) onDeviceAsrBroken = true else systemAsrBroken = true
+            startWavRecorder(topHint)
+            return
+        }
+
+        speechRecognizer = sr
+        coreView.topHintText = if (preferOnDevice) "本地极速听写中 · 轻触结束" else "系统听写分流中 · 轻触结束"
+        coreView.subtitleText = if (expectNextStep) "请直接说出下一步指令..." else "说完即刻执行"
+        coreView.coreState = CoreState.LISTENING
+        asrListening = true
+
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {
+                val level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                coreView.updateMicRms(level)
+            }
+
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {
+                coreView.updateMicRms(0f)
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (partial.isNotBlank()) {
+                    lastPartialText = partial
+                    coreView.subtitleText = partial
+                    coreView.invalidate()
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                asrListening = false
+                destroySpeechRecognizer()
+                val transcript = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                    .ifBlank { lastPartialText.trim() }
+                if (transcript.isBlank()) {
+                    coreView.coreState = CoreState.STANDBY
+                } else {
+                    handleFastTranscript(transcript)
+                }
+            }
+
+            override fun onError(error: Int) {
+                val hadOnDevice = asrUsingOnDevice
+                asrListening = false
+                destroySpeechRecognizer()
+                if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    val saved = lastPartialText.trim()
+                    if (saved.length >= 2) {
+                        handleFastTranscript(saved)
+                    } else {
+                        coreView.coreState = CoreState.STANDBY
+                    }
+                    return
+                }
+                if (hadOnDevice) {
+                    onDeviceAsrBroken = true
+                } else {
+                    systemAsrBroken = true
+                }
+                coreView.coreState = CoreState.STANDBY
+                uiHandler.postDelayed({ startWavRecorder("已切高精度录音 · 请说话") }, 180L)
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+        }
+        val started = runCatching {
+            sr.startListening(intent)
+            true
+        }.getOrDefault(false)
+        if (!started) {
+            destroySpeechRecognizer()
+            if (preferOnDevice) onDeviceAsrBroken = true else systemAsrBroken = true
+            startWavRecorder(topHint)
+        }
+    }
+
+    private fun startWavRecorder(topHint: String = "正在听你说 · 引力收声") {
+        player.stop()
+        localSpeaker.stop()
         coreView.topHintText = topHint
         coreView.subtitleText = if (expectNextStep) "请直接说出下一步指令..." else "长句可自然停顿 · 轻触立刻发"
         coreView.coreState = CoreState.LISTENING
@@ -494,14 +658,77 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun handleFastTranscript(transcript: String) {
+        coreView.topHintText = "极速分流中..."
+        coreView.subtitleText = transcript
+        coreView.coreState = CoreState.SPEAKING
+
+        scope.launch {
+            val fastRes = withContext(Dispatchers.IO) {
+                LocalFastRouter.tryHandle(this@MainActivity, transcript)
+            }
+            if (fastRes.handled) {
+                if (fastRes.useCloudTts) {
+                    speakJarvisMp3OrLocal(fastRes.topHint, fastRes.speech) {
+                        if (coreView.coreState == CoreState.SPEAKING) {
+                            coreView.coreState = CoreState.STANDBY
+                        }
+                    }
+                } else {
+                    coreView.topHintText = fastRes.topHint
+                    coreView.subtitleText = fastRes.speech
+                    coreView.coreState = CoreState.SPEAKING
+                    localSpeaker.speak(
+                        fastRes.speech,
+                        onWave = { rms, bands -> coreView.updateSpeakerWave(rms, bands) },
+                        onComplete = { runOnUiThread { coreView.coreState = CoreState.STANDBY } },
+                    )
+                }
+            } else {
+                runVertexTextAgent(transcript)
+            }
+        }
+    }
+
     private fun uploadVoiceWav(wavBytes: ByteArray) {
         runVertexAgent(wavBytes)
+    }
+
+    private fun runVertexTextAgent(userText: String) {
+        if (!VertexAuthClient.hasCredentials(this)) {
+            coreView.coreState = CoreState.STANDBY
+            Toast.makeText(this, "尚未同步 Vertex 凭证，请长按菜单拉取", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pendingAlertConvId = ""
+        expectNextStep = false
+        val btPrecheck = VertexNetworkRouter.isBluetoothNetworkAvailable(this)
+        coreView.topHintText = if (btPrecheck) "Vertex 文本直连思考中..." else "Vertex 寻找蓝牙通道中..."
+        coreView.subtitleText = userText
+
+        scope.launch {
+            val (reply, ttsMp3) = withContext(Dispatchers.IO) {
+                VertexNetworkRouter.acquireSession(this@MainActivity).use { netSession ->
+                    runOnUiThread {
+                        coreView.topHintText = "Vertex (${netSession.transportLabel}) 思考中..."
+                    }
+                    val rep = GeminiWatchAgent.processText(this@MainActivity, userText, focusedConvId, netSession)
+                    val mp3 = if (rep.ok && !rep.silentNoSpeech && !rep.fastLocalSpeech) {
+                        CloudSpeechClient.synthesizeMp3(this@MainActivity, rep.speech, netSession.client)
+                    } else {
+                        null
+                    }
+                    rep to mp3
+                }
+            }
+            speakAgentReply(reply, ttsMp3)
+        }
     }
 
     private fun runVertexAgent(wavBytes: ByteArray) {
         if (!VertexAuthClient.hasCredentials(this)) {
             coreView.coreState = CoreState.STANDBY
-            Toast.makeText(this, "尚未同步 Vertex 凭证，请长按菜单第5项拉取", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "尚未同步 Vertex 凭证，请长按菜单拉取", Toast.LENGTH_SHORT).show()
             return
         }
         pendingAlertConvId = ""
@@ -517,7 +744,7 @@ class MainActivity : AppCompatActivity() {
                         coreView.topHintText = "Vertex (${netSession.transportLabel}) 思考中..."
                     }
                     val rep = GeminiWatchAgent.processVoice(this@MainActivity, wavBytes, focusedConvId, netSession)
-                    val mp3 = if (rep.ok && !rep.silentNoSpeech) {
+                    val mp3 = if (rep.ok && !rep.silentNoSpeech && !rep.fastLocalSpeech) {
                         CloudSpeechClient.synthesizeMp3(this@MainActivity, rep.speech, netSession.client)
                     } else {
                         null
@@ -525,34 +752,38 @@ class MainActivity : AppCompatActivity() {
                     rep to mp3
                 }
             }
-            syncMenuLabels()
+            speakAgentReply(reply, ttsMp3)
+        }
+    }
 
-            if (reply.silentNoSpeech) {
-                coreView.coreState = CoreState.STANDBY
-                return@launch
-            }
+    private fun speakAgentReply(reply: AgentReply, ttsMp3: ByteArray?) {
+        syncMenuLabels()
 
-            val tag = if (reply.transportLabel.isNotBlank()) " · ${reply.transportLabel}" else ""
-            if (ttsMp3 != null) {
-                coreView.topHintText = "Vertex 贾维斯$tag"
-                coreView.subtitleText = reply.speech
-                coreView.coreState = CoreState.SPEAKING
-                player.playMp3Bytes(
-                    this@MainActivity,
-                    ttsMp3,
-                    onWave = { rms, bands -> coreView.updateSpeakerWave(rms, bands) },
-                    onComplete = { runOnUiThread { coreView.coreState = CoreState.STANDBY } },
-                )
-            } else {
-                coreView.topHintText = if (reply.ok) "Vertex 贾维斯$tag" else "Vertex 异常$tag"
-                coreView.subtitleText = reply.speech
-                coreView.coreState = CoreState.SPEAKING
-                localSpeaker.speak(
-                    reply.speech,
-                    onWave = { rms, bands -> coreView.updateSpeakerWave(rms, bands) },
-                    onComplete = { runOnUiThread { coreView.coreState = CoreState.STANDBY } },
-                )
-            }
+        if (reply.silentNoSpeech) {
+            coreView.coreState = CoreState.STANDBY
+            return
+        }
+
+        val tag = if (reply.transportLabel.isNotBlank()) " · ${reply.transportLabel}" else ""
+        if (ttsMp3 != null) {
+            coreView.topHintText = "Vertex 贾维斯$tag"
+            coreView.subtitleText = reply.speech
+            coreView.coreState = CoreState.SPEAKING
+            player.playMp3Bytes(
+                this@MainActivity,
+                ttsMp3,
+                onWave = { rms, bands -> coreView.updateSpeakerWave(rms, bands) },
+                onComplete = { runOnUiThread { coreView.coreState = CoreState.STANDBY } },
+            )
+        } else {
+            coreView.topHintText = if (reply.ok) "Vertex 贾维斯$tag" else "Vertex 异常$tag"
+            coreView.subtitleText = reply.speech
+            coreView.coreState = CoreState.SPEAKING
+            localSpeaker.speak(
+                reply.speech,
+                onWave = { rms, bands -> coreView.updateSpeakerWave(rms, bands) },
+                onComplete = { runOnUiThread { coreView.coreState = CoreState.STANDBY } },
+            )
         }
     }
 
@@ -753,23 +984,35 @@ class MainActivity : AppCompatActivity() {
                 Prefs.setWechatAnnounceEnabled(this, next)
                 syncMenuLabels()
                 if (next && !JarvisNotificationListener.isEnabled(this)) {
-                    Toast.makeText(this, "请打开通知权限以接收微信与来电播报", Toast.LENGTH_LONG).show()
-                    WatchSystemTools.controlDisplayAndMedia(this, "open_app", "notif_settings")
+                    coreView.showQuickMenu = false
+                    val res = WatchSystemTools.controlDisplayAndMedia(this, "open_app", "notif_settings")
+                    val tip = res.optString("speech").ifBlank { res.optString("opened_label") }
+                        .ifBlank { "请打开通知权限以接收微信与来电播报" }
+                    Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
                 }
             }
             1 -> {
+                val next = !Prefs.isFastAsrEnabled(this)
+                Prefs.setFastAsrEnabled(this, next)
+                if (next) {
+                    onDeviceAsrBroken = false
+                    systemAsrBroken = false
+                }
+                syncMenuLabels()
+            }
+            2 -> {
                 val next = !Prefs.isHomeDutyEnabled(this)
                 Prefs.setHomeDutyEnabled(this, next)
                 if (next) WatchDutyService.start(this) else WatchDutyService.stop(this)
                 syncMenuLabels()
             }
-            2 -> {
+            3 -> {
                 val next = !Prefs.isChimeEnabled(this)
                 Prefs.setChimeEnabled(this, next)
                 if (next) HourlyChimeScheduler.scheduleNext(this) else HourlyChimeScheduler.cancel(this)
                 syncMenuLabels()
             }
-            3 -> {
+            4 -> {
                 coreView.showQuickMenu = false
                 val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
                 val resId = HourlyChimeScheduler.rawResIdForHour(this, hour)
@@ -782,11 +1025,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            4 -> {
+            5 -> {
                 coreView.showQuickMenu = false
                 pullVertexProvision(showToastIfMissing = true)
             }
-            5 -> {
+            6 -> {
                 coreView.showQuickMenu = false
                 checkAndSelfUpdate()
             }
@@ -799,6 +1042,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun syncMenuLabels() {
         val wechatOn = Prefs.isWechatAnnounceEnabled(this)
+        val fastOn = Prefs.isFastAsrEnabled(this)
         val hasCreds = VertexAuthClient.hasCredentials(this)
         val dutyOn = Prefs.isHomeDutyEnabled(this)
         val chimeOn = Prefs.isChimeEnabled(this)
@@ -813,6 +1057,7 @@ class MainActivity : AppCompatActivity() {
 
         coreView.quickMenuItems = listOf(
             QuickMenuItem(if (wechatOn) "微信轻声报信：开" else "微信轻声报信：关", "仅报发信人 · 不自动念正文"),
+            QuickMenuItem(if (fastOn) "极速本地分流：开" else "极速本地分流：关", "手表指令零云端秒执行"),
             QuickMenuItem(if (dutyOn) "电脑完工提醒：开" else "电脑完工提醒：关", "桌面会话实时通知"),
             QuickMenuItem(if (chimeOn) "整点报时：开" else "整点报时：关", "01:00–07:00 自动静默"),
             QuickMenuItem("试听整点报时", "离线神经男声"),

@@ -37,8 +37,8 @@ android {
         applicationId = "com.selfuse.jarviswatch"
         minSdk = 30
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.0.0"
+        versionCode = 6
+        versionName = "2.1.0"
 
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"${defaultServerUrl.replace("\"", "\\\"")}\"")
         buildConfigField("String", "DEFAULT_AUTH_TOKEN", "\"${defaultToken.replace("\"", "\\\"")}\"")

@@ -1,8 +1,8 @@
-# J.A.R.V.I.S. Watch Commander (`v2.0.0`)
+# J.A.R.V.I.S. Watch Commander (`v2.1.0`)
 
-Unified Single-Brain Wear OS Voice Commander for **Antigravity IDE**, **Watch/Phone Controls**, and **Google Cloud Vertex AI**.
+Local-First Unified-Brain Wear OS Voice Commander for **Antigravity IDE**, **Watch/Phone Controls**, and **Google Cloud Vertex AI**.
 
-面向 **Wear OS（如 Galaxy Watch 8 Classic）** 与桌面端 **Antigravity** 的**统一单脑语音总管**：以 Watch 端 Vertex AI（Gemini + Cloud TTS MP3）作为唯一核心大脑，彻底免除电脑显卡显存占用与本地 WAV 音频推流（零爆音），通过 18 项原生工具兼顾桌面多窗口调度、手表硬件控制、手机通讯录拨号、微信/来电通知轻声提醒与正文按需语音播报。
+面向 **Wear OS（如 Galaxy Watch 8 Classic）** 与桌面端 **Antigravity** 的**本地极速分流 + 统一单脑语音总管**：手表系统操控、设置页跳转（含 One UI Watch 四级降级与实话反馈）、倒计时/电量与内存微信播报优先走手表本地零云端极速通道；复杂任务通过文本/单轮短路 Vertex AI（禁止 Round 2 音频重传）调度 18 项工具与桌面多窗口。
 
 ---
 
@@ -11,11 +11,10 @@ Unified Single-Brain Wear OS Voice Commander for **Antigravity IDE**, **Watch/Ph
 ```text
 ┌───────────────────────────────────────────────────────────────────────────┐
 │                         Wear OS Watch App (Kotlin)                        │
-│  • Unified Vertex AI Brain (gemini-3-flash-preview + Cloud TTS MP3)       │
-│  • 60fps Geodesic-Fluid Core + Rotary Bezel 3-Slot Carousel Menu          │
-│  • Triple Anti-Hallucination Gate + 45s Long-Sentence Adaptive VAD        │
-│  • 18 Tools: PC Hub + Local Memos + Watch Controls + Contacts/Call +      │
-│              RAM-Only WeChat/Call Notifications + Bluetooth OTA Updater   │
+│  • Local-First Fast Path: SpeechRecognizer + LocalFastRouter (0 Cloud API)│
+│  • Unified Vertex Brain (Single-Shot Tools + No Round-2 Audio Re-upload)  │
+│  • Main-Thread Activity Launcher + 4-Tier Wear OS Settings Fallback       │
+│  • 60fps Geodesic-Fluid Core + Rotary Bezel Carousel + Bluetooth OTA      │
 └───────────────┬───────────────────────────────────────────┬───────────────┘
                 │ Thin JSON Bridge (Phone LAN / Wi-Fi)      │ TRANSPORT_BLUETOOTH (Phone Proxy)
                 ▼                                           ▼

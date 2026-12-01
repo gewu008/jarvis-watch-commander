@@ -136,6 +136,10 @@ class LocalFallbackSpeaker(ctx: Context) {
     private var pendingWave: ((Float, FloatArray) -> Unit)? = null
     private var pendingComplete: (() -> Unit)? = null
 
+    fun warmUp() {
+        ensureInit()
+    }
+
     private fun ensureInit() {
         if (tts != null) return
         tts = TextToSpeech(appCtx) { status ->

@@ -16,6 +16,7 @@ object Prefs {
     private const val KEY_VERTEX_MODEL = "vertex_model"
     private const val KEY_VERTEX_TTS_VOICE = "vertex_tts_voice"
     private const val KEY_WECHAT_ANNOUNCE = "wechat_announce_enabled"
+    private const val KEY_FAST_ASR = "fast_asr_enabled"
 
     const val BRAIN_AUTO = "auto"
     const val BRAIN_VERTEX = "vertex"
@@ -64,6 +65,12 @@ object Prefs {
 
     fun setWechatAnnounceEnabled(ctx: Context, enabled: Boolean) {
         sp(ctx).edit().putBoolean(KEY_WECHAT_ANNOUNCE, enabled).apply()
+    }
+
+    fun isFastAsrEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_FAST_ASR, true)
+
+    fun setFastAsrEnabled(ctx: Context, enabled: Boolean) {
+        sp(ctx).edit().putBoolean(KEY_FAST_ASR, enabled).apply()
     }
 
     fun getBrainMode(ctx: Context): String {

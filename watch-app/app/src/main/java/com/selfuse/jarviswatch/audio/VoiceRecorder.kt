@@ -25,8 +25,9 @@ class VoiceRecorder {
     @SuppressLint("MissingPermission")
     fun start(
         maxDurationMs: Long = 45_000L,
-        silenceStopMs: Long = 2_600L,
-        minRecordMs: Long = 1_200L,
+        silenceStopMs: Long = 2_200L,
+        shortSilenceStopMs: Long = 1_300L,
+        minRecordMs: Long = 1_100L,
         noSpeechGraceMs: Long = 8_000L,
         onRms: (Float) -> Unit,
         onElapsedSec: (Int) -> Unit = {},
@@ -115,8 +116,9 @@ class VoiceRecorder {
                         voicedDurationMs += (read * 1000L) / sampleRate
                     }
 
+                    val activeSilenceMs = if (voicedDurationMs < 2_500L) shortSilenceStopMs else silenceStopMs
                     if (elapsed >= maxDurationMs) break
-                    if (heardSpeech && elapsed >= minRecordMs && (now - lastSpeechAt) >= silenceStopMs) {
+                    if (heardSpeech && elapsed >= minRecordMs && (now - lastSpeechAt) >= activeSilenceMs) {
                         break
                     }
                     if (!heardSpeech && elapsed >= noSpeechGraceMs) {
